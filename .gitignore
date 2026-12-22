@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+*.o
+*.so
+
+# Local prebuilt SDK and large ONNX models (fetched via scripts/fetch-models.sh or AUR PKGBUILD)
+third_party/
+models/*.onnx
+
+# AUR makepkg build outputs
+aur/src/
+aur/pkg/
+aur/*.pkg.tar.*
+aur/*.tar.gz
+aur/*.zip
+aur/*.onnx
+
+# Debug captures & editor files
+*.pgm
+*.raw
+.vscode/
+*.swp
+*~
