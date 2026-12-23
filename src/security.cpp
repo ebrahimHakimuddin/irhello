@@ -1,0 +1,330 @@
+#include "security.hpp"
+
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <syslog.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+namespace fs = std::filesystem;
+
+namespace irhello {
+
+namespace {
+
+std::string bytes_to_hex(const unsigned char* data, size_t len) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (size_t i = 0; i < len; ++i) {
+        oss << std::setw(2) << static_cast<int>(data[i]);
+    }
+    return oss.str();
+}
+
+std::string trim_lower(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    s = s.substr(i);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string sanitize_user(const std::string& u) {
+    std::string out;
+    for (char c : u) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.') {
+            out.push_back(c);
+        }
+    }
+    return out.empty() ? "unknown" : out;
+}
+
+}  // namespace
+
+bool verify_root_owned_secure(const std::string& path, bool require_private,
+                              bool allow_symlink, std::string& err) {
+    struct stat st{};
+    int r = allow_symlink ? ::stat(path.c_str(), &st) : ::lstat(path.c_str(), &st);
+    if (r != 0) {
+        err = "Cannot stat " + path;
+        return false;
+    }
+    if (!allow_symlink && S_ISLNK(st.st_mode)) {
+        err = "Refusing symlink: " + path;
+        return false;
+    }
+    if (st.st_uid != 0) {
+        err = "Security violation: " + path + " is not owned by root";
+        return false;
+    }
+    if (require_private) {
+        if ((st.st_mode & 0077) != 0) {
+            err = "Security violation: " + path + " must not be group/world accessible (need 0600/0700)";
+            return false;
+        }
+    } else {
+        if ((st.st_mode & 0022) != 0) {
+            err = "Security violation: " + path + " must not be group/world writable";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool verify_file_sha256(const std::string& path, const std::string& expected_hex,
+                        std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        err = "Failed to open file for SHA-256 verification: " + path;
+        return false;
+    }
+
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        err = "EVP_MD_CTX_new failed";
+        return false;
+    }
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+        EVP_MD_CTX_free(ctx);
+        err = "EVP_DigestInit_ex failed";
+        return false;
+    }
+
+    char buf[65536];
+    while (in.good()) {
+        in.read(buf, sizeof(buf));
+        std::streamsize n = in.gcount();
+        if (n > 0 && EVP_DigestUpdate(ctx, buf, static_cast<size_t>(n)) != 1) {
+            EVP_MD_CTX_free(ctx);
+            err = "EVP_DigestUpdate failed";
+            return false;
+        }
+    }
+
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0;
+    bool ok = EVP_DigestFinal_ex(ctx, digest, &dlen) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok || dlen != 32) {
+        err = "EVP_DigestFinal_ex failed";
+        return false;
+    }
+
+    std::string actual = bytes_to_hex(digest, dlen);
+    if (!constant_time_hex_eq(actual, trim_lower(expected_hex))) {
+        err = "SHA-256 mismatch for " + path + " (got " + actual + ")";
+        return false;
+    }
+    return true;
+}
+
+bool ensure_hmac_key(const std::string& key_path, std::vector<uint8_t>& out_key,
+                     std::string& err) {
+    if (fs::exists(key_path)) {
+        return load_hmac_key(key_path, geteuid() == 0, out_key, err);
+    }
+
+    std::error_code ec;
+    fs::create_directories(fs::path(key_path).parent_path(), ec);
+    if (ec) {
+        err = "Failed to create key directory: " + ec.message();
+        return false;
+    }
+
+    out_key.resize(32);
+    if (RAND_bytes(out_key.data(), static_cast<int>(out_key.size())) != 1) {
+        err = "RAND_bytes failed generating HMAC key";
+        return false;
+    }
+
+    std::string tmp = key_path + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        err = "Failed to write HMAC key: " + tmp;
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(out_key.data()),
+              static_cast<std::streamsize>(out_key.size()));
+    out.close();
+    if (!out.good()) {
+        err = "Failed writing HMAC key bytes";
+        return false;
+    }
+    ::chmod(tmp.c_str(), 0600);
+    fs::rename(tmp, key_path, ec);
+    if (ec) {
+        err = "Failed committing HMAC key: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool load_hmac_key(const std::string& key_path, bool require_root_owned,
+                   std::vector<uint8_t>& out_key, std::string& err) {
+    if (require_root_owned) {
+        if (!verify_root_owned_secure(key_path, true, false, err)) {
+            return false;
+        }
+    }
+    std::ifstream in(key_path, std::ios::binary);
+    if (!in.is_open()) {
+        err = "Missing HMAC key: " + key_path;
+        return false;
+    }
+    out_key.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (out_key.size() < 32) {
+        err = "Invalid HMAC key length in " + key_path;
+        return false;
+    }
+    return true;
+}
+
+std::string compute_hmac_sha256_hex(const std::vector<uint8_t>& key,
+                                    const std::string& data) {
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int mlen = 0;
+    unsigned char* res = HMAC(EVP_sha256(),
+                              key.data(), static_cast<int>(key.size()),
+                              reinterpret_cast<const unsigned char*>(data.data()), data.size(),
+                              mac, &mlen);
+    if (!res || mlen != 32) return "";
+    return bytes_to_hex(mac, mlen);
+}
+
+bool constant_time_hex_eq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
+                            const std::string& expected_pid, std::string& err) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        err = "Camera fd is not a character device";
+        return false;
+    }
+    unsigned int maj = major(st.st_rdev);
+    unsigned int min = minor(st.st_rdev);
+    if (maj != 81) {
+        err = "Refusing non-V4L2 character device (major=" + std::to_string(maj) + ")";
+        return false;
+    }
+
+    fs::path sys_char = fs::path("/sys/dev/char") / (std::to_string(maj) + ":" + std::to_string(min));
+    std::error_code ec;
+    fs::path v4l_dir = fs::canonical(sys_char, ec);
+    if (ec) {
+        err = "Cannot resolve sysfs node for camera device";
+        return false;
+    }
+
+    // Verify real kernel driver is uvcvideo (blocks v4l2loopback / virtual cameras)
+    fs::path driver_link = v4l_dir / "device" / "driver";
+    fs::path driver_target = fs::canonical(driver_link, ec);
+    if (ec || driver_target.filename() != "uvcvideo") {
+        err = "Security violation: camera driver is not uvcvideo (virtual/loopback cameras are blocked)";
+        return false;
+    }
+
+    if (!expected_vid.empty() && !expected_pid.empty()) {
+        fs::path usb_dev = v4l_dir / "device" / "..";
+        auto read_trimmed = [](const fs::path& p) -> std::string {
+            std::ifstream f(p);
+            std::string s;
+            std::getline(f, s);
+            return trim_lower(s);
+        };
+        std::string vid = read_trimmed(usb_dev / "idVendor");
+        std::string pid = read_trimmed(usb_dev / "idProduct");
+        if (vid != trim_lower(expected_vid) || pid != trim_lower(expected_pid)) {
+            err = "Security violation: camera USB ID " + vid + ":" + pid +
+                  " does not match pinned hardware " + expected_vid + ":" + expected_pid;
+            return false;
+        }
+    }
+    return true;
+}
+
+LockoutStatus check_lockout(const std::string& username, int max_failures,
+                            int lockout_seconds) {
+    LockoutStatus st;
+    if (max_failures <= 0 || lockout_seconds <= 0) return st;
+
+    fs::path p = fs::path("/run/irhello") / ("lockout_" + sanitize_user(username));
+    std::ifstream in(p);
+    if (!in.is_open()) return st;
+
+    int fails = 0;
+    long long last_ts = 0;
+    if (!(in >> fails >> last_ts)) return st;
+
+    long long now = static_cast<long long>(std::time(nullptr));
+    long long elapsed = now - last_ts;
+    if (elapsed < 0 || elapsed >= lockout_seconds) {
+        return st;
+    }
+    st.failures = fails;
+    if (fails >= max_failures) {
+        st.locked = true;
+        st.retry_after_sec = static_cast<int>(lockout_seconds - elapsed);
+    }
+    return st;
+}
+
+void record_auth_failure(const std::string& username, int max_failures,
+                         int lockout_seconds) {
+    if (geteuid() != 0 || max_failures <= 0 || lockout_seconds <= 0) return;
+
+    std::error_code ec;
+    fs::create_directories("/run/irhello", ec);
+    ::chmod("/run/irhello", 0700);
+
+    fs::path p = fs::path("/run/irhello") / ("lockout_" + sanitize_user(username));
+    int fails = 0;
+    long long last_ts = 0;
+    long long now = static_cast<long long>(std::time(nullptr));
+
+    {
+        std::ifstream in(p);
+        if (in.is_open() && (in >> fails >> last_ts)) {
+            if (now - last_ts >= lockout_seconds) fails = 0;
+        }
+    }
+    ++fails;
+
+    std::string tmp = p.string() + ".tmp";
+    std::ofstream out(tmp, std::ios::trunc);
+    if (out.is_open()) {
+        out << fails << " " << now << "\n";
+        out.close();
+        ::chmod(tmp.c_str(), 0600);
+        fs::rename(tmp, p, ec);
+    }
+}
+
+void clear_lockout(const std::string& username) {
+    if (geteuid() != 0) return;
+    std::error_code ec;
+    fs::remove(fs::path("/run/irhello") / ("lockout_" + sanitize_user(username)), ec);
+}
+
+void audit_log(int priority, const std::string& message) {
+    openlog("irhello", LOG_PID | LOG_NDELAY, LOG_AUTHPRIV);
+    syslog(priority, "%s", message.c_str());
+    closelog();
+}
+
+}  // namespace irhello
