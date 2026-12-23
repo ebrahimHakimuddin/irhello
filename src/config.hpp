@@ -1,0 +1,80 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace irhello {
+
+struct Config {
+    // Camera settings (empty device_path auto-discovers IR GREY camera)
+    std::string device_path;
+    uint32_t width = 640;
+    uint32_t height = 480;
+    bool ir_only = true;
+
+    // Hardware identity pinning (always requires real uvcvideo driver; optional USB VID:PID pin)
+    bool verify_hardware = true;
+    std::string pinned_usb_vid;
+    std::string pinned_usb_pid;
+
+    // UVC Extension Unit (IR emitter control)
+    bool ir_xu_enabled = true;
+    uint8_t ir_xu_unit = 7;
+    uint8_t ir_xu_selector = 6;
+    std::vector<uint8_t> ir_xu_control = {0x01, 0x03, 0x02, 0x00, 0x00,
+                                          0x00, 0x00, 0x00, 0x00};
+
+    // Frame quality / IR flood filtering
+    double min_frame_mean = 15.0;
+    double max_frame_mean = 220.0;
+    double min_frame_stdev = 15.0;
+    double dark_frame_max_mean = 20.0;
+    int warmup_frames = 8;
+    // Fast-fail if physical lens cover is closed (N consecutive pitch-black frames)
+    int cover_closed_frames = 6;
+    double cover_closed_max_mean = 3.5;
+    uint8_t cover_closed_max_pixel = 20;
+
+    // Active IR Liveness & Presentation Attack Detection
+    bool require_ir_pulse = true;
+    bool use_ambient_subtraction = true;
+    double min_ir_pulse_delta = 25.0;
+    double min_face_size = 96.0;
+    double min_eye_distance = 32.0;
+    double min_sharpness = 18.0;
+    double min_temporal_mad = 0.4;
+
+    // Recognition settings
+    double detect_threshold = 0.65;
+    double match_threshold = 0.50;
+    int required_matches = 3;
+    int timeout_ms = 3500;
+    int num_threads = 4;
+
+    // Lockout & safety checks
+    int max_failures = 3;
+    int lockout_seconds = 300;
+    bool check_privacy_shutter = true;
+    bool check_lid_state = true;
+    bool skip_ssh = true;
+
+    // Paths
+    std::string models_dir;
+    std::string store_dir;
+    std::string hmac_key_path;
+
+    static Config load(const std::string& explicit_path = "");
+    // Hardened loader for PAM: ignores all env vars and user-writable paths
+    static bool load_strict_pam(Config& out, std::string& err);
+
+    std::string resolve_device_path() const;
+    std::string resolve_models_dir(const std::string& argv0 = "") const;
+    std::string resolve_store_dir() const;
+    std::string resolve_hmac_key_path() const;
+};
+
+std::vector<uint8_t> parse_hex_bytes(const std::string& hex);
+std::string to_hex_bytes(const std::vector<uint8_t>& bytes);
+
+}  // namespace irhello
