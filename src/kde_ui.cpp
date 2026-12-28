@@ -1,0 +1,1276 @@
+#include "kde_ui.hpp"
+#include "liveness.hpp"
+#include "security.hpp"
+
+#include <KAboutData>
+#include <KLocalizedString>
+#include <KMessageWidget>
+#include <KSeparator>
+#include <KTitleWidget>
+#include <QApplication>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QMutexLocker>
+#include <QPainter>
+#include <QPainterPath>
+#include <QProcess>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QSlider>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QTabWidget>
+#include <QVBoxLayout>
+
+#include <pwd.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+namespace irhello_ui {
+
+namespace {
+
+std::string current_username() {
+    if (const char* sudo_user = std::getenv("SUDO_USER")) {
+        if (*sudo_user) return sudo_user;
+    }
+    if (passwd* pw = getpwuid(getuid())) {
+        if (pw->pw_name) return pw->pw_name;
+    }
+    if (const char* user = std::getenv("USER")) {
+        if (*user) return user;
+    }
+    return "root";
+}
+
+bool frame_is_usable(const irhello::Frame& f, const irhello::Config& cfg) {
+    return f.stats.mean >= cfg.min_frame_mean &&
+           f.stats.mean <= cfg.max_frame_mean &&
+           f.stats.stdev >= cfg.min_frame_stdev;
+}
+
+QImage gray_to_qimage(const std::vector<uint8_t>& buf, int w, int h) {
+    QImage img(w, h, QImage::Format_Grayscale8);
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(img.scanLine(y), buf.data() + static_cast<size_t>(y) * w,
+                    static_cast<size_t>(w));
+    }
+    return img;
+}
+
+QIcon load_app_icon(const std::string& argv0) {
+    QIcon themed = QIcon::fromTheme(QStringLiteral("irhello"));
+    if (!themed.isNull()) return themed;
+
+    std::vector<fs::path> candidates = {
+        "/usr/share/icons/hicolor/256x256/apps/irhello.png",
+        "/usr/local/share/icons/hicolor/256x256/apps/irhello.png",
+        "./assets/irhello.png",
+    };
+    if (!argv0.empty()) {
+        std::error_code ec;
+        fs::path exe = fs::weakly_canonical(argv0, ec);
+        if (!ec) {
+            candidates.insert(candidates.begin(), exe.parent_path().parent_path() / "assets" / "irhello.png");
+        }
+    }
+    for (const auto& p : candidates) {
+        if (fs::exists(p)) {
+            QIcon img(QString::fromStdString(p.string()));
+            if (!img.isNull()) return img;
+        }
+    }
+    return QIcon::fromTheme(QStringLiteral("preferences-desktop-user-password"));
+}
+
+std::string find_installed_tool(const std::string& name) {
+    if (fs::exists("/usr/bin/" + name)) return "/usr/bin/" + name;
+    if (fs::exists("/usr/local/bin/" + name)) return "/usr/local/bin/" + name;
+    return "";
+}
+
+}  // namespace
+
+// ======================== CameraWorker ========================
+
+CameraWorker::CameraWorker(irhello::Config cfg, std::string models_dir, std::string username,
+                           QObject* parent)
+    : QThread(parent),
+      models_dir_(std::move(models_dir)),
+      username_(std::move(username)),
+      cfg_(std::move(cfg)) {}
+
+CameraWorker::~CameraWorker() {
+    request_stop();
+    wait();
+}
+
+void CameraWorker::request_stop() {
+    stop_.store(true);
+}
+
+void CameraWorker::update_config(const irhello::Config& cfg) {
+    QMutexLocker lk(&mutex_);
+    cfg_ = cfg;
+}
+
+void CameraWorker::update_enrolled(const std::vector<irhello::StoredFace>& faces) {
+    QMutexLocker lk(&mutex_);
+    enrolled_ = faces;
+}
+
+void CameraWorker::start_enrollment(const std::string& label, int samples) {
+    QMutexLocker lk(&mutex_);
+    enrolling_ = true;
+    enroll_label_ = label.empty() ? "default" : label;
+    enroll_target_ = std::max(1, samples);
+    enroll_samples_.clear();
+}
+
+void CameraWorker::run() {
+    irhello::Config local_cfg;
+    {
+        QMutexLocker lk(&mutex_);
+        local_cfg = cfg_;
+    }
+
+    irhello::FaceEngine engine;
+    std::string err;
+    if (!engine.init(models_dir_, local_cfg.num_threads, err)) {
+        emit statusError(QString::fromStdString(err));
+        return;
+    }
+
+    irhello::IrCamera cam;
+    if (!cam.open(local_cfg, err)) {
+        emit statusError(QString::fromStdString(err));
+        return;
+    }
+    if (local_cfg.check_privacy_shutter) {
+        if (auto priv = cam.is_privacy_shutter_closed(); priv.has_value() && *priv) {
+            emit statusError(QStringLiteral("Hardware camera privacy shutter is closed."));
+            return;
+        }
+    }
+    if (!cam.start_streaming(err)) {
+        emit statusError(QString::fromStdString(err));
+        return;
+    }
+
+    int frame_idx = 0;
+    int pitch_black_streak = 0;
+    bool reported_cover_closed = false;
+    auto last_enroll_time = Clock::now() - std::chrono::seconds(1);
+    std::optional<irhello::Frame> last_dark;
+    std::optional<std::vector<uint8_t>> prev_aligned;
+
+    while (!stop_.load()) {
+        irhello::Frame f;
+        if (!cam.grab_frame(f, 200, err)) {
+            continue;
+        }
+        ++frame_idx;
+
+        std::vector<irhello::StoredFace> enrolled_copy;
+        bool do_enroll = false;
+        int enroll_target = 3;
+        std::string enroll_label;
+        {
+            QMutexLocker lk(&mutex_);
+            local_cfg = cfg_;
+            enrolled_copy = enrolled_;
+            do_enroll = enrolling_;
+            enroll_target = enroll_target_;
+            enroll_label = enroll_label_;
+        }
+
+        if (frame_idx <= local_cfg.warmup_frames) continue;
+
+        bool is_pitch_black = f.stats.mean <= local_cfg.cover_closed_max_mean &&
+                              f.stats.max_val <= local_cfg.cover_closed_max_pixel &&
+                              f.stats.stdev <= 3.0;
+        if (is_pitch_black) {
+            ++pitch_black_streak;
+            if (!reported_cover_closed && local_cfg.cover_closed_frames > 0 &&
+                pitch_black_streak >= local_cfg.cover_closed_frames) {
+                reported_cover_closed = true;
+                emit coverClosedChanged(true);
+            }
+        } else if (f.stats.mean > local_cfg.dark_frame_max_mean) {
+            pitch_black_streak = 0;
+            if (reported_cover_closed) {
+                reported_cover_closed = false;
+                emit coverClosedChanged(false);
+            }
+        }
+
+        if (f.stats.mean <= local_cfg.dark_frame_max_mean) {
+            last_dark = std::move(f);
+            continue;
+        }
+        if (!frame_is_usable(f, local_cfg)) continue;
+
+        auto t0 = Clock::now();
+        irhello::Frame proc = (local_cfg.use_ambient_subtraction && last_dark.has_value())
+                                  ? irhello::subtract_ir_ambient(f, *last_dark)
+                                  : f;
+        auto norm = irhello::normalize_ir_frame(proc);
+
+        LiveFrameUpdate upd;
+        upd.ir_image = gray_to_qimage(norm, static_cast<int>(proc.width), static_cast<int>(proc.height));
+        upd.mean = f.stats.mean;
+        upd.stdev = f.stats.stdev;
+        upd.has_enrolled = !enrolled_copy.empty();
+
+        auto faces = engine.detect(proc, static_cast<float>(local_cfg.detect_threshold));
+        if (!faces.empty()) {
+            const auto& best = *std::max_element(
+                faces.begin(), faces.end(),
+                [](const irhello::FaceDetection& a, const irhello::FaceDetection& b) {
+                    return (a.w * a.h * a.score) < (b.w * b.h * b.score);
+                });
+
+            upd.has_face = true;
+            upd.box_x = best.x;
+            upd.box_y = best.y;
+            upd.box_w = best.w;
+            upd.box_h = best.h;
+            upd.det_score = best.score;
+            upd.landmarks = best.landmarks;
+
+            std::vector<uint8_t> aligned;
+            auto emb = engine.extract_embedding(proc, best, &aligned);
+            if (aligned.size() == 112 * 112) {
+                upd.aligned_face = gray_to_qimage(aligned, 112, 112);
+            }
+
+            auto live = irhello::evaluate_liveness(
+                f, last_dark.has_value() ? &(*last_dark) : nullptr,
+                faces, best, aligned,
+                prev_aligned.has_value() ? &(*prev_aligned) : nullptr, local_cfg);
+            upd.liveness_ok = live.passed;
+            upd.ir_delta = live.ir_delta;
+            upd.sharpness = live.sharpness;
+            upd.liveness_reason = live.reject_reason;
+            if (aligned.size() == 112 * 112) prev_aligned = aligned;
+
+            if (emb) {
+                if (!enrolled_copy.empty()) {
+                    float top_sim = -1.0f;
+                    std::string top_lbl;
+                    for (const auto& sf : enrolled_copy) {
+                        float s = irhello::FaceEngine::cosine_similarity(*emb, sf.embedding);
+                        if (s > top_sim) {
+                            top_sim = s;
+                            top_lbl = sf.label;
+                        }
+                    }
+                    upd.similarity = top_sim;
+                    upd.match_label = top_lbl;
+                    upd.matched = live.passed &&
+                                  (top_sim >= static_cast<float>(local_cfg.match_threshold));
+                }
+
+                // Handle live enrollment sample collection (requires liveness pass!)
+                if (do_enroll && live.passed &&
+                    Clock::now() - last_enroll_time >= std::chrono::milliseconds(300)) {
+                    bool accept = true;
+                    int captured_count = 0;
+                    bool finished = false;
+                    irhello::Embedding avg{};
+                    {
+                        QMutexLocker lk(&mutex_);
+                        if (!enroll_samples_.empty()) {
+                            float self_sim =
+                                irhello::FaceEngine::cosine_similarity(enroll_samples_[0], *emb);
+                            if (self_sim < 0.65f) accept = false;
+                        }
+                        if (accept) {
+                            enroll_samples_.push_back(*emb);
+                            last_enroll_time = Clock::now();
+                            captured_count = static_cast<int>(enroll_samples_.size());
+                            if (captured_count >= enroll_target) {
+                                for (const auto& e : enroll_samples_) {
+                                    for (size_t i = 0; i < avg.size(); ++i) avg[i] += e[i];
+                                }
+                                double norm2 = 0.0;
+                                for (float v : avg) norm2 += static_cast<double>(v) * v;
+                                float inv = static_cast<float>(1.0 / std::sqrt(norm2));
+                                for (float& v : avg) v *= inv;
+                                enrolling_ = false;
+                                enroll_samples_.clear();
+                                finished = true;
+                            }
+                        }
+                    }
+                    if (accept) {
+                        emit enrollmentProgress(captured_count, enroll_target);
+                    }
+                    if (finished) {
+                        irhello::FaceStore store(local_cfg.resolve_store_dir(),
+                                                 local_cfg.resolve_hmac_key_path());
+                        int new_id = 0;
+                        std::string serr;
+                        if (store.add_face(username_, enroll_label, avg, new_id, serr)) {
+                            emit enrollmentFinished(
+                                true,
+                                QStringLiteral("Enrolled HMAC-signed model #%1 ('%2').")
+                                    .arg(new_id)
+                                    .arg(QString::fromStdString(enroll_label)));
+                        } else {
+                            emit enrollmentFinished(false, QString::fromStdString(serr));
+                        }
+                    }
+                }
+            }
+        }
+
+        upd.inference_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+        emit frameReady(upd);
+    }
+
+    cam.close();
+}
+
+// ======================== IrVideoWidget ========================
+
+IrVideoWidget::IrVideoWidget(QWidget* parent) : QWidget(parent) {
+    setMinimumSize(480, 360);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+}
+
+void IrVideoWidget::setUpdate(const LiveFrameUpdate& update) {
+    last_ = update;
+    has_frame_ = !update.ir_image.isNull();
+    QWidget::update();
+}
+
+void IrVideoWidget::setMirrored(bool mirrored) {
+    mirrored_ = mirrored;
+    update();
+}
+
+void IrVideoWidget::clearFeed(const QString& placeholder) {
+    has_frame_ = false;
+    placeholder_ = placeholder;
+    update();
+}
+
+void IrVideoWidget::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    // Rounded dark frame canvas
+    QPainterPath clip;
+    clip.addRoundedRect(rect().adjusted(1, 1, -1, -1), 10, 10);
+    p.setClipPath(clip);
+    p.fillRect(rect(), QColor(18, 20, 24));
+
+    if (!has_frame_) {
+        p.setPen(QColor(180, 185, 195));
+        p.drawText(rect(), Qt::AlignCenter, placeholder_);
+        p.setClipping(false);
+        p.setPen(QPen(palette().color(QPalette::Mid), 1));
+        p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 10, 10);
+        return;
+    }
+
+    QImage img = mirrored_ ? last_.ir_image.flipped(Qt::Horizontal) : last_.ir_image;
+    const QSize scaled = img.size().scaled(size(), Qt::KeepAspectRatio);
+    const QRect target((width() - scaled.width()) / 2, (height() - scaled.height()) / 2,
+                       scaled.width(), scaled.height());
+    p.drawImage(target, img);
+
+    const double sx = static_cast<double>(target.width()) / img.width();
+    const double sy = static_cast<double>(target.height()) / img.height();
+
+    auto mapX = [&](float x) {
+        float mx = mirrored_ ? (static_cast<float>(img.width()) - x) : x;
+        return target.left() + mx * sx;
+    };
+    auto mapY = [&](float y) { return target.top() + y * sy; };
+
+    if (last_.has_face) {
+        QColor accent = !last_.liveness_ok
+                            ? QColor(243, 156, 18)  // amber when liveness check fails/waits
+                            : (!last_.has_enrolled
+                                   ? palette().color(QPalette::Highlight)
+                                   : (last_.matched ? QColor(46, 204, 113) : QColor(231, 76, 60)));
+
+        double bx = mirrored_ ? mapX(last_.box_x + last_.box_w) : mapX(last_.box_x);
+        double by = mapY(last_.box_y);
+        double bw = last_.box_w * sx;
+        double bh = last_.box_h * sy;
+        QRectF faceRect(bx, by, bw, bh);
+
+        p.setPen(QPen(accent, 2.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(faceRect, 8, 8);
+
+        // Landmarks
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 229, 255, 220));
+        for (const auto& pt : last_.landmarks) {
+            p.drawEllipse(QPointF(mapX(pt.x), mapY(pt.y)), 3.2, 3.2);
+        }
+
+        // Status pill above bounding box
+        QString badge;
+        if (!last_.liveness_ok) {
+            badge = QStringLiteral("LIVENESS: %1")
+                        .arg(QString::fromStdString(last_.liveness_reason));
+        } else if (!last_.has_enrolled) {
+            badge = QStringLiteral("LIVE IR · dIR +%1").arg(last_.ir_delta, 0, 'f', 0);
+        } else if (last_.matched) {
+            badge = QStringLiteral("VERIFIED · %1 (%2) · dIR +%3")
+                        .arg(last_.similarity, 0, 'f', 2)
+                        .arg(QString::fromStdString(last_.match_label))
+                        .arg(last_.ir_delta, 0, 'f', 0);
+        } else {
+            badge = QStringLiteral("NO MATCH · %1 · dIR +%2")
+                        .arg(last_.similarity, 0, 'f', 2)
+                        .arg(last_.ir_delta, 0, 'f', 0);
+        }
+
+        QFont bf = font();
+        bf.setBold(true);
+        bf.setPointSize(9);
+        p.setFont(bf);
+        QFontMetrics fm(bf);
+        QRect br = fm.boundingRect(badge).adjusted(-8, -4, 8, 4);
+        QRectF pill(faceRect.left(), std::max(target.top() + 8.0, faceRect.top() - br.height() - 6),
+                    br.width(), br.height());
+        p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 215));
+        p.drawRoundedRect(pill, 5, 5);
+        p.setPen(Qt::white);
+        p.drawText(pill, Qt::AlignCenter, badge);
+
+        // Aligned 112x112 face crop inset
+        if (!last_.aligned_face.isNull() && target.width() > 260) {
+            QImage inset = mirrored_ ? last_.aligned_face.flipped(Qt::Horizontal) : last_.aligned_face;
+            QRect insetRect(target.left() + 12, target.top() + 12, 96, 96);
+            p.drawImage(insetRect, inset);
+            p.setPen(QPen(accent, 2));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(insetRect, 6, 6);
+        }
+    }
+
+    p.setClipping(false);
+    p.setPen(QPen(palette().color(QPalette::Mid), 1));
+    p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 10, 10);
+}
+
+// ======================== MainWindow ========================
+
+MainWindow::MainWindow(const std::string& argv0, const std::string& config_path, QWidget* parent)
+    : KMainWindow(parent),
+      argv0_(argv0),
+      config_path_(config_path),
+      username_(current_username()),
+      cfg_(irhello::Config::load(config_path)) {
+    setWindowTitle(QStringLiteral("IR Hello — Face Authentication"));
+    setWindowIcon(load_app_icon(argv0_));
+    resize(1040, 660);
+
+    buildUi();
+    reloadEnrolledList();
+    refreshSystemStatus();
+    startCamera();
+}
+
+MainWindow::~MainWindow() {
+    stopCamera();
+}
+
+void MainWindow::buildUi() {
+    auto* central = new QWidget(this);
+    auto* root = new QVBoxLayout(central);
+    root->setContentsMargins(12, 10, 12, 12);
+    root->setSpacing(10);
+
+    // Native KDE KTitleWidget header
+    title_widget_ = new KTitleWidget(central);
+    title_widget_->setText(QStringLiteral("IR Hello — Face Authentication"));
+    title_widget_->setComment(
+        QStringLiteral("Native IR biometric authentication for %1 · YuNet + ArcFace R50 512-d (ONNX Runtime)")
+            .arg(QString::fromStdString(username_)));
+    title_widget_->setIcon(load_app_icon(argv0_));
+    title_widget_->setIconSize(QSize(40, 40));
+    root->addWidget(title_widget_);
+
+    banner_ = new KMessageWidget(central);
+    banner_->setCloseButtonVisible(true);
+    banner_->hide();
+    root->addWidget(banner_);
+
+    // Main horizontal split: Live IR Feed | Controls
+    auto* splitter = new QSplitter(Qt::Horizontal, central);
+    splitter->setChildrenCollapsible(false);
+
+    // --- Left pane: Live IR preview ---
+    auto* left_pane = new QWidget(splitter);
+    auto* left_lay = new QVBoxLayout(left_pane);
+    left_lay->setContentsMargins(0, 0, 6, 0);
+    left_lay->setSpacing(8);
+
+    video_widget_ = new IrVideoWidget(left_pane);
+    left_lay->addWidget(video_widget_, 1);
+
+    auto* cam_bar = new QHBoxLayout();
+    toggle_cam_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("media-playback-pause")),
+                                      QStringLiteral("Pause Camera"), left_pane);
+    connect(toggle_cam_btn_, &QPushButton::clicked, this, &MainWindow::onToggleCamera);
+    cam_bar->addWidget(toggle_cam_btn_);
+
+    mirror_check_ = new QCheckBox(QStringLiteral("Mirror Preview"), left_pane);
+    mirror_check_->setChecked(true);
+    connect(mirror_check_, &QCheckBox::toggled, video_widget_, &IrVideoWidget::setMirrored);
+    cam_bar->addWidget(mirror_check_);
+    cam_bar->addStretch();
+
+    telemetry_label_ = new QLabel(QStringLiteral("Waiting for IR frames..."), left_pane);
+    telemetry_label_->setStyleSheet(QStringLiteral("color: palette(placeholderText);"));
+    cam_bar->addWidget(telemetry_label_);
+    left_lay->addLayout(cam_bar);
+
+    // --- Right pane: Tabbed KDE panel ---
+    auto* tabs = new QTabWidget(splitter);
+    tabs->setMinimumWidth(360);
+
+    // Tab 1: Face Models
+    auto* faces_tab = new QWidget(tabs);
+    auto* faces_lay = new QVBoxLayout(faces_tab);
+    faces_lay->setSpacing(10);
+
+    auto* enroll_box = new QGroupBox(QStringLiteral("Enroll New Face Model"), faces_tab);
+    auto* enroll_lay = new QVBoxLayout(enroll_box);
+
+    auto* lbl_row = new QHBoxLayout();
+    lbl_row->addWidget(new QLabel(QStringLiteral("Label:"), enroll_box));
+    label_input_ = new QLineEdit(QStringLiteral("primary"), enroll_box);
+    label_input_->setPlaceholderText(QStringLiteral("e.g. primary, glasses, low-light"));
+    lbl_row->addWidget(label_input_);
+    enroll_lay->addLayout(lbl_row);
+
+    auto* btn_row = new QHBoxLayout();
+    enroll_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("list-add-user")),
+                                  QStringLiteral("Enroll Face"), enroll_box);
+    connect(enroll_btn_, &QPushButton::clicked, this, &MainWindow::onEnrollClicked);
+    btn_row->addWidget(enroll_btn_);
+
+    test_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("checkmark")),
+                                QStringLiteral("Test Unlock"), enroll_box);
+    connect(test_btn_, &QPushButton::clicked, this, &MainWindow::onTestUnlockClicked);
+    btn_row->addWidget(test_btn_);
+    enroll_lay->addLayout(btn_row);
+
+    enroll_progress_ = new QProgressBar(enroll_box);
+    enroll_progress_->setRange(0, 3);
+    enroll_progress_->setValue(0);
+    enroll_progress_->hide();
+    enroll_lay->addWidget(enroll_progress_);
+
+    faces_lay->addWidget(enroll_box);
+
+    auto* list_box = new QGroupBox(QStringLiteral("Enrolled Face Models"), faces_tab);
+    auto* list_lay = new QVBoxLayout(list_box);
+
+    faces_list_ = new QListWidget(list_box);
+    list_lay->addWidget(faces_list_, 1);
+
+    auto* rm_row = new QHBoxLayout();
+    remove_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-delete")),
+                                  QStringLiteral("Remove Selected"), list_box);
+    connect(remove_btn_, &QPushButton::clicked, this, &MainWindow::onRemoveSelected);
+    rm_row->addWidget(remove_btn_);
+
+    clear_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-clear-all")),
+                                 QStringLiteral("Clear All"), list_box);
+    connect(clear_btn_, &QPushButton::clicked, this, &MainWindow::onClearAll);
+    rm_row->addWidget(clear_btn_);
+    list_lay->addLayout(rm_row);
+
+    faces_lay->addWidget(list_box, 1);
+    tabs->addTab(faces_tab, QIcon::fromTheme(QStringLiteral("user-identity")),
+                 QStringLiteral("Faces"));
+
+    // Tab 2: Tuning & Hardware
+    auto* tune_tab = new QWidget(tabs);
+    auto* tune_lay = new QVBoxLayout(tune_tab);
+    auto* form = new QFormLayout();
+    form->setSpacing(8);
+
+    auto* match_row = new QHBoxLayout();
+    match_slider_ = new QSlider(Qt::Horizontal, tune_tab);
+    match_slider_->setRange(30, 75);
+    match_slider_->setValue(static_cast<int>(std::lround(cfg_.match_threshold * 100)));
+    match_val_label_ = new QLabel(QString::number(cfg_.match_threshold, 'f', 2), tune_tab);
+    match_val_label_->setMinimumWidth(36);
+    match_row->addWidget(match_slider_);
+    match_row->addWidget(match_val_label_);
+    form->addRow(QStringLiteral("Match threshold:"), match_row);
+
+    auto* det_row = new QHBoxLayout();
+    detect_slider_ = new QSlider(Qt::Horizontal, tune_tab);
+    detect_slider_->setRange(40, 90);
+    detect_slider_->setValue(static_cast<int>(std::lround(cfg_.detect_threshold * 100)));
+    detect_val_label_ = new QLabel(QString::number(cfg_.detect_threshold, 'f', 2), tune_tab);
+    detect_val_label_->setMinimumWidth(36);
+    det_row->addWidget(detect_slider_);
+    det_row->addWidget(detect_val_label_);
+    form->addRow(QStringLiteral("Detection threshold:"), det_row);
+
+    req_matches_spin_ = new QSpinBox(tune_tab);
+    req_matches_spin_->setRange(1, 5);
+    req_matches_spin_->setValue(cfg_.required_matches);
+    form->addRow(QStringLiteral("Required matches:"), req_matches_spin_);
+
+    timeout_spin_ = new QSpinBox(tune_tab);
+    timeout_spin_->setRange(1000, 8000);
+    timeout_spin_->setSingleStep(250);
+    timeout_spin_->setSuffix(QStringLiteral(" ms"));
+    timeout_spin_->setValue(cfg_.timeout_ms);
+    form->addRow(QStringLiteral("Auth timeout:"), timeout_spin_);
+
+    min_mean_spin_ = new QDoubleSpinBox(tune_tab);
+    min_mean_spin_->setRange(0.0, 200.0);
+    min_mean_spin_->setValue(cfg_.min_frame_mean);
+    form->addRow(QStringLiteral("Min IR brightness:"), min_mean_spin_);
+
+    max_mean_spin_ = new QDoubleSpinBox(tune_tab);
+    max_mean_spin_->setRange(50.0, 255.0);
+    max_mean_spin_->setValue(cfg_.max_frame_mean);
+    form->addRow(QStringLiteral("Max IR brightness:"), max_mean_spin_);
+
+    min_stdev_spin_ = new QDoubleSpinBox(tune_tab);
+    min_stdev_spin_->setRange(0.0, 100.0);
+    min_stdev_spin_->setValue(cfg_.min_frame_stdev);
+    form->addRow(QStringLiteral("Min IR contrast:"), min_stdev_spin_);
+
+    tune_lay->addLayout(form);
+    tune_lay->addWidget(new KSeparator(Qt::Horizontal, tune_tab));
+
+    privacy_check_ = new QCheckBox(QStringLiteral("Respect hardware privacy shutter"), tune_tab);
+    privacy_check_->setChecked(cfg_.check_privacy_shutter);
+    tune_lay->addWidget(privacy_check_);
+
+    lid_check_ = new QCheckBox(QStringLiteral("Skip when laptop lid is closed"), tune_tab);
+    lid_check_->setChecked(cfg_.check_lid_state);
+    tune_lay->addWidget(lid_check_);
+
+    ssh_check_ = new QCheckBox(QStringLiteral("Skip during SSH / remote sessions"), tune_tab);
+    ssh_check_->setChecked(cfg_.skip_ssh);
+    tune_lay->addWidget(ssh_check_);
+
+    tune_lay->addStretch();
+
+    auto* save_btn = new QPushButton(QIcon::fromTheme(QStringLiteral("document-save")),
+                                     QStringLiteral("Save Configuration"), tune_tab);
+    connect(save_btn, &QPushButton::clicked, this, &MainWindow::onSaveConfig);
+    tune_lay->addWidget(save_btn);
+
+    connect(match_slider_, &QSlider::valueChanged, this, &MainWindow::onTuningChanged);
+    connect(detect_slider_, &QSlider::valueChanged, this, &MainWindow::onTuningChanged);
+    connect(req_matches_spin_, &QSpinBox::valueChanged, this, &MainWindow::onTuningChanged);
+    connect(timeout_spin_, &QSpinBox::valueChanged, this, &MainWindow::onTuningChanged);
+    connect(min_mean_spin_, &QDoubleSpinBox::valueChanged, this, &MainWindow::onTuningChanged);
+    connect(max_mean_spin_, &QDoubleSpinBox::valueChanged, this, &MainWindow::onTuningChanged);
+    connect(min_stdev_spin_, &QDoubleSpinBox::valueChanged, this, &MainWindow::onTuningChanged);
+
+    tabs->addTab(tune_tab, QIcon::fromTheme(QStringLiteral("configure")), QStringLiteral("Tuning"));
+
+    // Tab 3: System & PAM
+    auto* sys_tab = new QWidget(tabs);
+    auto* sys_lay = new QVBoxLayout(sys_tab);
+    sys_lay->setSpacing(8);
+
+    system_status_label_ = new QLabel(sys_tab);
+    system_status_label_->setTextFormat(Qt::RichText);
+    system_status_label_->setWordWrap(true);
+    system_status_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    sys_lay->addWidget(system_status_label_);
+
+    auto* pam_box = new QGroupBox(QStringLiteral("Wire Into System Authentication (PAM)"), sys_tab);
+    auto* pam_lay = new QVBoxLayout(pam_box);
+
+    pam_sudo_check_ = new QCheckBox(QStringLiteral("Terminal sudo (/etc/pam.d/sudo)"), pam_box);
+    pam_kde_check_ = new QCheckBox(QStringLiteral("KDE Lock Screen (/etc/pam.d/kde)"), pam_box);
+    pam_polkit_check_ = new QCheckBox(QStringLiteral("GUI Admin Prompts (/etc/pam.d/polkit-1)"), pam_box);
+    pam_plasmalogin_check_ = new QCheckBox(
+        QStringLiteral("Plasma Login Screen (/etc/pam.d/plasmalogin) — KWallet won't auto-unlock"),
+        pam_box);
+
+    pam_lay->addWidget(pam_sudo_check_);
+    pam_lay->addWidget(pam_kde_check_);
+    pam_lay->addWidget(pam_polkit_check_);
+    pam_lay->addWidget(pam_plasmalogin_check_);
+
+    auto* pam_btn_row = new QHBoxLayout();
+    apply_pam_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("dialog-ok-apply")),
+                                     QStringLiteral("Apply PAM Targets"), pam_box);
+    connect(apply_pam_btn_, &QPushButton::clicked, this, &MainWindow::onApplyPamTargets);
+    pam_btn_row->addWidget(apply_pam_btn_);
+
+    disable_pam_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-undo")),
+                                       QStringLiteral("Disable All (Rollback)"), pam_box);
+    connect(disable_pam_btn_, &QPushButton::clicked, this, &MainWindow::onDisableAllPam);
+    pam_btn_row->addWidget(disable_pam_btn_);
+    pam_lay->addLayout(pam_btn_row);
+
+    sys_enroll_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("list-add-user")),
+                                      QStringLiteral("Enroll Face into Root PAM Store (pkexec)"),
+                                      pam_box);
+    connect(sys_enroll_btn_, &QPushButton::clicked, this, &MainWindow::onEnrollSystemPam);
+    pam_lay->addWidget(sys_enroll_btn_);
+
+    sys_lay->addWidget(pam_box);
+
+    auto* pam_hint = new QLabel(
+        QStringLiteral(
+            "<b>First-time system install (terminal):</b><br>"
+            "<code>cd ~/Development/irhello &amp;&amp; sudo ./scripts/install.sh &amp;&amp; sudo irhello-pam wizard</code><br>"
+            "<small>Audit logs: <code>journalctl -t irhello -f</code></small>"),
+        sys_tab);
+    pam_hint->setWordWrap(true);
+    pam_hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    sys_lay->addWidget(pam_hint);
+
+    auto* copy_btn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")),
+                                     QStringLiteral("Copy Install & Guided Wizard Command"), sys_tab);
+    connect(copy_btn, &QPushButton::clicked, this, &MainWindow::onCopyInstallCmd);
+    sys_lay->addWidget(copy_btn);
+    sys_lay->addStretch();
+
+    tabs->addTab(sys_tab, QIcon::fromTheme(QStringLiteral("security-high")),
+                 QStringLiteral("System & PAM"));
+
+    splitter->addWidget(left_pane);
+    splitter->addWidget(tabs);
+    splitter->setStretchFactor(0, 3);
+    splitter->setStretchFactor(1, 2);
+
+    root->addWidget(splitter, 1);
+    setCentralWidget(central);
+}
+
+void MainWindow::startCamera() {
+    if (worker_) return;
+
+    video_widget_->clearFeed(QStringLiteral("Starting IR camera..."));
+    worker_ = new CameraWorker(cfg_, cfg_.resolve_models_dir(argv0_), username_, this);
+    worker_->update_enrolled(enrolled_);
+
+    connect(worker_, &CameraWorker::frameReady, this, &MainWindow::onFrameReady);
+    connect(worker_, &CameraWorker::statusError, this, &MainWindow::onCameraError);
+    connect(worker_, &CameraWorker::coverClosedChanged, this, [this](bool closed) {
+        if (closed) {
+            video_widget_->clearFeed(QStringLiteral("Camera cover appears closed\n(Slide shutter open for IR preview)"));
+            showBanner(QStringLiteral("Physical camera cover appears closed — PAM will fast-fail to password (~0.45s)."),
+                       KMessageWidget::Warning);
+        } else {
+            banner_->animatedHide();
+        }
+    });
+    connect(worker_, &CameraWorker::enrollmentProgress, this, &MainWindow::onEnrollmentProgress);
+    connect(worker_, &CameraWorker::enrollmentFinished, this, &MainWindow::onEnrollmentFinished);
+
+    worker_->start();
+    toggle_cam_btn_->setText(QStringLiteral("Pause Camera"));
+    toggle_cam_btn_->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-pause")));
+}
+
+void MainWindow::stopCamera() {
+    if (!worker_) return;
+    worker_->request_stop();
+    worker_->wait();
+    delete worker_;
+    worker_ = nullptr;
+
+    video_widget_->clearFeed(QStringLiteral("Camera paused"));
+    toggle_cam_btn_->setText(QStringLiteral("Start Camera"));
+    toggle_cam_btn_->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-start")));
+}
+
+void MainWindow::onToggleCamera() {
+    if (worker_) stopCamera();
+    else startCamera();
+}
+
+void MainWindow::onFrameReady(const LiveFrameUpdate& update) {
+    video_widget_->setUpdate(update);
+
+    QString tel = QStringLiteral("dIR +%1 · sharp %2 · %3 ms")
+                      .arg(update.ir_delta, 0, 'f', 1)
+                      .arg(update.sharpness, 0, 'f', 0)
+                      .arg(update.inference_ms);
+    if (update.has_face && update.has_enrolled) {
+        tel += QStringLiteral(" · sim %1").arg(update.similarity, 0, 'f', 3);
+    }
+    telemetry_label_->setText(tel);
+
+    if (test_mode_active_ && update.has_face && update.liveness_ok && update.matched) {
+        ++test_hits_;
+        if (test_hits_ >= cfg_.required_matches) {
+            test_mode_active_ = false;
+            test_hits_ = 0;
+            showBanner(
+                QStringLiteral("Verified as '%1' (model '%2', sim %3, dIR +%4, %5 ms).")
+                    .arg(QString::fromStdString(username_))
+                    .arg(QString::fromStdString(update.match_label))
+                    .arg(update.similarity, 0, 'f', 3)
+                    .arg(update.ir_delta, 0, 'f', 1)
+                    .arg(update.inference_ms),
+                KMessageWidget::Positive);
+        }
+    }
+}
+
+void MainWindow::onCameraError(const QString& msg) {
+    showBanner(msg, KMessageWidget::Error);
+    stopCamera();
+}
+
+void MainWindow::onEnrollClicked() {
+    if (!worker_) startCamera();
+    if (!worker_) return;
+
+    const std::string lbl = label_input_->text().trimmed().toStdString();
+    enroll_btn_->setEnabled(false);
+    enroll_progress_->setRange(0, 3);
+    enroll_progress_->setValue(0);
+    enroll_progress_->show();
+    showBanner(QStringLiteral("Look straight at the IR camera to capture 3 samples..."),
+               KMessageWidget::Information);
+
+    worker_->start_enrollment(lbl.empty() ? "primary" : lbl, 3);
+}
+
+void MainWindow::onEnrollmentProgress(int captured, int total) {
+    enroll_progress_->setRange(0, total);
+    enroll_progress_->setValue(captured);
+}
+
+void MainWindow::onEnrollmentFinished(bool ok, const QString& msg) {
+    enroll_btn_->setEnabled(true);
+    enroll_progress_->hide();
+    reloadEnrolledList();
+    refreshSystemStatus();
+    showBanner(msg, ok ? KMessageWidget::Positive : KMessageWidget::Error);
+}
+
+void MainWindow::onTestUnlockClicked() {
+    if (enrolled_.empty()) {
+        showBanner(QStringLiteral("Enroll at least one face model before testing unlock."),
+                   KMessageWidget::Warning);
+        return;
+    }
+    if (!worker_) startCamera();
+    test_mode_active_ = true;
+    test_hits_ = 0;
+    showBanner(QStringLiteral("Testing unlock — look at the IR camera..."),
+               KMessageWidget::Information);
+}
+
+void MainWindow::reloadEnrolledList() {
+    irhello::FaceStore store(cfg_.resolve_store_dir(), cfg_.resolve_hmac_key_path());
+    enrolled_ = store.load_user(username_);
+
+    faces_list_->clear();
+    for (const auto& f : enrolled_) {
+        auto* item = new QListWidgetItem(
+            QIcon::fromTheme(QStringLiteral("face-smile")),
+            QStringLiteral("#%1  %2  (%3)")
+                .arg(f.id)
+                .arg(QString::fromStdString(f.label))
+                .arg(QString::fromStdString(f.created_at)),
+            faces_list_);
+        item->setData(Qt::UserRole, f.id);
+    }
+
+    if (worker_) worker_->update_enrolled(enrolled_);
+}
+
+void MainWindow::onRemoveSelected() {
+    auto* item = faces_list_->currentItem();
+    if (!item) return;
+    int id = item->data(Qt::UserRole).toInt();
+
+    irhello::FaceStore store(cfg_.resolve_store_dir(), cfg_.resolve_hmac_key_path());
+    std::string err;
+    if (!store.remove_face(username_, id, err)) {
+        showBanner(QString::fromStdString(err), KMessageWidget::Error);
+        return;
+    }
+    reloadEnrolledList();
+    refreshSystemStatus();
+    showBanner(QStringLiteral("Removed face model #%1.").arg(id), KMessageWidget::Information);
+}
+
+void MainWindow::onClearAll() {
+    if (enrolled_.empty()) return;
+    auto ans = QMessageBox::question(
+        this, QStringLiteral("Clear Enrolled Faces"),
+        QStringLiteral("Remove all %1 enrolled face models for '%2'?")
+            .arg(enrolled_.size())
+            .arg(QString::fromStdString(username_)));
+    if (ans != QMessageBox::Yes) return;
+
+    irhello::FaceStore store(cfg_.resolve_store_dir(), cfg_.resolve_hmac_key_path());
+    std::string err;
+    if (!store.clear_user(username_, err)) {
+        showBanner(QString::fromStdString(err), KMessageWidget::Error);
+        return;
+    }
+    reloadEnrolledList();
+    refreshSystemStatus();
+    showBanner(QStringLiteral("Cleared all enrolled face models."), KMessageWidget::Information);
+}
+
+void MainWindow::onTuningChanged() {
+    cfg_.match_threshold = match_slider_->value() / 100.0;
+    cfg_.detect_threshold = detect_slider_->value() / 100.0;
+    cfg_.required_matches = req_matches_spin_->value();
+    cfg_.timeout_ms = timeout_spin_->value();
+    cfg_.min_frame_mean = min_mean_spin_->value();
+    cfg_.max_frame_mean = max_mean_spin_->value();
+    cfg_.min_frame_stdev = min_stdev_spin_->value();
+    cfg_.check_privacy_shutter = privacy_check_->isChecked();
+    cfg_.check_lid_state = lid_check_->isChecked();
+    cfg_.skip_ssh = ssh_check_->isChecked();
+
+    match_val_label_->setText(QString::number(cfg_.match_threshold, 'f', 2));
+    detect_val_label_->setText(QString::number(cfg_.detect_threshold, 'f', 2));
+
+    if (worker_) worker_->update_config(cfg_);
+}
+
+void MainWindow::onSaveConfig() {
+    onTuningChanged();
+    std::string target = config_path_;
+    if (target.empty()) {
+        if (geteuid() == 0) {
+            target = "/etc/irhello/config.ini";
+        } else if (const char* home = std::getenv("HOME")) {
+            target = std::string(home) + "/.config/irhello/config.ini";
+        } else {
+            target = "./config.ini";
+        }
+    }
+
+    std::error_code ec;
+    fs::create_directories(fs::path(target).parent_path(), ec);
+    std::ofstream out(target, std::ios::trunc);
+    if (!out.is_open()) {
+        showBanner(QStringLiteral("Failed to save config to %1").arg(QString::fromStdString(target)),
+                   KMessageWidget::Error);
+        return;
+    }
+
+    out << "# irhello high-security configuration\n\n"
+        << "[camera]\n"
+        << "device_path = " << cfg_.device_path << "\n"
+        << "width = " << cfg_.width << "\n"
+        << "height = " << cfg_.height << "\n"
+        << "ir_only = " << (cfg_.ir_only ? "true" : "false") << "\n"
+        << "verify_hardware = " << (cfg_.verify_hardware ? "true" : "false") << "\n"
+        << "pinned_usb_vid = " << cfg_.pinned_usb_vid << "\n"
+        << "pinned_usb_pid = " << cfg_.pinned_usb_pid << "\n"
+        << "ir_xu_enabled = " << (cfg_.ir_xu_enabled ? "true" : "false") << "\n"
+        << "ir_xu_unit = " << static_cast<int>(cfg_.ir_xu_unit) << "\n"
+        << "ir_xu_selector = " << static_cast<int>(cfg_.ir_xu_selector) << "\n"
+        << "ir_xu_control = " << irhello::to_hex_bytes(cfg_.ir_xu_control) << "\n\n"
+        << "[quality]\n"
+        << "min_frame_mean = " << cfg_.min_frame_mean << "\n"
+        << "max_frame_mean = " << cfg_.max_frame_mean << "\n"
+        << "min_frame_stdev = " << cfg_.min_frame_stdev << "\n"
+        << "dark_frame_max_mean = " << cfg_.dark_frame_max_mean << "\n"
+        << "warmup_frames = " << cfg_.warmup_frames << "\n\n"
+        << "[liveness]\n"
+        << "require_ir_pulse = " << (cfg_.require_ir_pulse ? "true" : "false") << "\n"
+        << "use_ambient_subtraction = " << (cfg_.use_ambient_subtraction ? "true" : "false") << "\n"
+        << "min_ir_pulse_delta = " << cfg_.min_ir_pulse_delta << "\n"
+        << "min_face_size = " << cfg_.min_face_size << "\n"
+        << "min_eye_distance = " << cfg_.min_eye_distance << "\n"
+        << "min_sharpness = " << cfg_.min_sharpness << "\n"
+        << "min_temporal_mad = " << cfg_.min_temporal_mad << "\n\n"
+        << "[recognition]\n"
+        << "detect_threshold = " << cfg_.detect_threshold << "\n"
+        << "match_threshold = " << cfg_.match_threshold << "\n"
+        << "required_matches = " << cfg_.required_matches << "\n"
+        << "timeout_ms = " << cfg_.timeout_ms << "\n"
+        << "num_threads = " << cfg_.num_threads << "\n\n"
+        << "[safety]\n"
+        << "max_failures = " << cfg_.max_failures << "\n"
+        << "lockout_seconds = " << cfg_.lockout_seconds << "\n"
+        << "check_privacy_shutter = " << (cfg_.check_privacy_shutter ? "true" : "false") << "\n"
+        << "check_lid_state = " << (cfg_.check_lid_state ? "true" : "false") << "\n"
+        << "skip_ssh = " << (cfg_.skip_ssh ? "true" : "false") << "\n";
+
+    showBanner(QStringLiteral("Saved configuration to %1").arg(QString::fromStdString(target)),
+               KMessageWidget::Positive);
+}
+
+void MainWindow::refreshSystemStatus() {
+    bool pam_ok = fs::exists("/usr/lib/security/pam_irhello.so");
+    std::string models_dir = cfg_.resolve_models_dir(argv0_);
+    std::string sha_err;
+    bool models_ok =
+        irhello::verify_file_sha256(
+            (fs::path(models_dir) / irhello::kYuNetModelFile).string(),
+            irhello::kYuNetSha256, sha_err) &&
+        irhello::verify_file_sha256(
+            (fs::path(models_dir) / irhello::kRecModelFile).string(),
+            irhello::kRecModelSha256, sha_err);
+    auto lo = irhello::check_lockout(username_, cfg_.max_failures, cfg_.lockout_seconds);
+
+    QString html = QStringLiteral(
+                       "<table cellspacing='4'>"
+                       "<tr><td><b>User:</b></td><td>%1</td></tr>"
+                       "<tr><td><b>Hardware Pin:</b></td><td><code>uvcvideo %2:%3</code> (anti-loopback)</td></tr>"
+                       "<tr><td><b>Active Liveness:</b></td><td>IR Pulse Delta + Ambient Sub + Sharpness + Anti-Replay</td></tr>"
+                       "<tr><td><b>Model SHA-256:</b></td><td>%4</td></tr>"
+                       "<tr><td><b>Face Store:</b></td><td><code>%5</code> (%6 HMAC-signed)</td></tr>"
+                       "<tr><td><b>Lockout:</b></td><td>%7 (max %8 fails / %9s)</td></tr>"
+                       "<tr><td><b>PAM Module:</b></td><td>%10</td></tr>"
+                       "</table>")
+                       .arg(QString::fromStdString(username_))
+                       .arg(QString::fromStdString(cfg_.pinned_usb_vid))
+                       .arg(QString::fromStdString(cfg_.pinned_usb_pid))
+                       .arg(models_ok ? QStringLiteral("YuNet + ArcFace R50 (512-d) VERIFIED")
+                                      : QStringLiteral("VERIFICATION FAILED"))
+                       .arg(QString::fromStdString(cfg_.resolve_store_dir()))
+                       .arg(enrolled_.size())
+                       .arg(lo.locked ? QStringLiteral("LOCKED (%1s left)").arg(lo.retry_after_sec)
+                                      : QStringLiteral("Active / Unlocked"))
+                       .arg(cfg_.max_failures)
+                       .arg(cfg_.lockout_seconds)
+                       .arg(pam_ok ? QStringLiteral("Installed (/usr/lib/security/pam_irhello.so)")
+                                   : QStringLiteral("Not installed yet"));
+    system_status_label_->setText(html);
+    refreshPamCheckboxes();
+}
+
+void MainWindow::refreshPamCheckboxes() {
+    auto is_pam_wired = [](const std::string& target) -> bool {
+        std::ifstream in("/etc/pam.d/" + target);
+        if (!in.is_open()) return false;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.find("pam_irhello.so") != std::string::npos &&
+                line.find("auth") != std::string::npos &&
+                line.find("sufficient") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const bool installed = !find_installed_tool("irhello-pam").empty() &&
+                           fs::exists("/usr/lib/security/pam_irhello.so");
+
+    pam_sudo_check_->setChecked(is_pam_wired("sudo"));
+    pam_kde_check_->setChecked(is_pam_wired("kde"));
+    pam_polkit_check_->setChecked(is_pam_wired("polkit-1"));
+    pam_plasmalogin_check_->setChecked(is_pam_wired("plasmalogin"));
+
+    pam_sudo_check_->setEnabled(installed);
+    pam_kde_check_->setEnabled(installed);
+    pam_polkit_check_->setEnabled(installed);
+    pam_plasmalogin_check_->setEnabled(installed);
+    apply_pam_btn_->setEnabled(installed);
+    disable_pam_btn_->setEnabled(installed);
+    sys_enroll_btn_->setEnabled(installed);
+}
+
+void MainWindow::onApplyPamTargets() {
+    const std::string pam_tool = find_installed_tool("irhello-pam");
+    if (pam_tool.empty()) {
+        showBanner(QStringLiteral("Install irhello first (via paru -S irhello or sudo ./scripts/install.sh)."),
+                   KMessageWidget::Warning);
+        return;
+    }
+
+    QStringList enable_list;
+    QStringList disable_list;
+    auto classify = [&](QCheckBox* cb, const QString& name) {
+        if (cb->isChecked()) enable_list << name;
+        else disable_list << name;
+    };
+    classify(pam_sudo_check_, QStringLiteral("sudo"));
+    classify(pam_kde_check_, QStringLiteral("kde"));
+    classify(pam_polkit_check_, QStringLiteral("polkit-1"));
+    classify(pam_plasmalogin_check_, QStringLiteral("plasmalogin"));
+
+    const QString qtool = QString::fromStdString(pam_tool);
+    QStringList script_cmds;
+    if (!enable_list.isEmpty()) {
+        script_cmds << (qtool + QStringLiteral(" enable ") + enable_list.join(' '));
+    }
+    if (!disable_list.isEmpty()) {
+        script_cmds << (qtool + QStringLiteral(" disable ") + disable_list.join(' '));
+    }
+
+    QProcess proc;
+    proc.start(QStringLiteral("pkexec"),
+               {QStringLiteral("/usr/bin/bash"), QStringLiteral("-c"),
+                script_cmds.join(QStringLiteral(" && "))});
+    proc.waitForFinished(60000);
+
+    refreshSystemStatus();
+    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        showBanner(QStringLiteral("Updated PAM targets successfully (backups saved in /etc/irhello/pam-backups)."),
+                   KMessageWidget::Positive);
+    } else {
+        QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        showBanner(err.isEmpty() ? QStringLiteral("PAM update cancelled or failed.") : err,
+                   KMessageWidget::Warning);
+    }
+}
+
+void MainWindow::onDisableAllPam() {
+    const std::string pam_tool = find_installed_tool("irhello-pam");
+    if (pam_tool.empty()) return;
+    QProcess proc;
+    proc.start(QStringLiteral("pkexec"),
+               {QString::fromStdString(pam_tool),
+                QStringLiteral("disable"), QStringLiteral("all")});
+    proc.waitForFinished(60000);
+    refreshSystemStatus();
+    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        showBanner(QStringLiteral("Disabled IR Hello on all PAM services (clean password-only rollback)."),
+                   KMessageWidget::Information);
+    } else {
+        showBanner(QStringLiteral("Rollback cancelled or failed."), KMessageWidget::Warning);
+    }
+}
+
+void MainWindow::onEnrollSystemPam() {
+    const std::string cli_tool = find_installed_tool("irhello");
+    if (cli_tool.empty()) return;
+    const bool was_running = (worker_ != nullptr);
+    stopCamera();
+
+    QString lbl = label_input_->text().trimmed();
+    if (lbl.isEmpty()) lbl = QStringLiteral("primary");
+
+    showBanner(QStringLiteral("Look at the IR camera after authenticating to enroll into root PAM store..."),
+               KMessageWidget::Information);
+    QApplication::processEvents();
+
+    QProcess proc;
+    proc.start(QStringLiteral("pkexec"),
+               {QString::fromStdString(cli_tool),
+                QStringLiteral("enroll"),
+                QStringLiteral("--user"), QString::fromStdString(username_),
+                QStringLiteral("--label"), lbl});
+    proc.waitForFinished(60000);
+
+    if (was_running) startCamera();
+    refreshSystemStatus();
+
+    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        showBanner(QStringLiteral("Enrolled HMAC-signed face model into /etc/irhello/users/%1.faces.")
+                       .arg(QString::fromStdString(username_)),
+                   KMessageWidget::Positive);
+    } else {
+        QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        showBanner(err.isEmpty() ? QStringLiteral("System enrollment cancelled or failed.") : err,
+                   KMessageWidget::Error);
+    }
+}
+
+void MainWindow::onCopyInstallCmd() {
+    QString cmd = QStringLiteral(
+        "cd ~/Development/irhello && sudo ./scripts/install.sh && sudo irhello-pam wizard");
+    QApplication::clipboard()->setText(cmd);
+    showBanner(QStringLiteral("Copied install & guided PAM wizard command to clipboard."),
+               KMessageWidget::Positive);
+}
+
+void MainWindow::showBanner(const QString& text, int type) {
+    banner_->setMessageType(static_cast<KMessageWidget::MessageType>(type));
+    banner_->setText(text);
+    banner_->animatedShow();
+}
+
+QIcon load_app_icon(const std::string& argv0) {
+    QIcon themed = QIcon::fromTheme(QStringLiteral("irhello"));
+    if (!themed.isNull()) return themed;
+
+    std::vector<fs::path> candidates = {
+        "/usr/share/icons/hicolor/256x256/apps/irhello.png",
+        "/usr/local/share/icons/hicolor/256x256/apps/irhello.png",
+        "./assets/irhello.png",
+    };
+    if (!argv0.empty()) {
+        std::error_code ec;
+        fs::path exe = fs::weakly_canonical(argv0, ec);
+        if (!ec) {
+            candidates.insert(candidates.begin(), exe.parent_path().parent_path() / "assets" / "irhello.png");
+        }
+    }
+    for (const auto& p : candidates) {
+        if (fs::exists(p)) {
+            QIcon img(QString::fromStdString(p.string()));
+            if (!img.isNull()) return img;
+        }
+    }
+    return QIcon::fromTheme(QStringLiteral("preferences-desktop-user-password"));
+}
+
+std::string find_installed_tool(const std::string& name) {
+    if (fs::exists("/usr/bin/" + name)) return "/usr/bin/" + name;
+    if (fs::exists("/usr/local/bin/" + name)) return "/usr/local/bin/" + name;
+    return "";
+}
+
+}  // namespace irhello_ui
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+
+    KLocalizedString::setApplicationDomain("irhello");
+    KAboutData about(
+        QStringLiteral("irhello-ui"),
+        QStringLiteral("IR Hello"),
+        QStringLiteral("1.0.0"),
+        QStringLiteral("Native KDE IR Face Authentication for Linux"),
+        KAboutLicense::MIT);
+    KAboutData::setApplicationData(about);
+
+    qRegisterMetaType<irhello_ui::LiveFrameUpdate>("irhello_ui::LiveFrameUpdate");
+
+    std::string config_path;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+            config_path = argv[++i];
+        }
+    }
+
+    irhello_ui::MainWindow win(argv[0], config_path);
+    win.show();
+    return app.exec();
+}

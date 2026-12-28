@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=IR Hello
+GenericName=IR Face Authentication
+Comment=Configure and preview native IR face unlock for Linux
+Exec=irhello-ui
+Icon=irhello
+Terminal=false
+Categories=Settings;Security;HardwareSettings;Qt;KDE;
+Keywords=face;hello;biometric;ir;camera;login;unlock;
