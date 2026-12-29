@@ -97,8 +97,14 @@ int cmd_status(const irhello::Config& cfg, const std::string& argv0, const std::
     std::cout << "User:             " << user << "\n";
     std::cout << "Config device:    " << cfg.device_path << "\n";
     std::cout << "Resolved device:  " << cfg.resolve_device_path() << "\n";
+    std::string hw_pin_str = "disabled";
+    if (cfg.verify_hardware) {
+        hw_pin_str = (!cfg.pinned_usb_vid.empty() && !cfg.pinned_usb_pid.empty())
+                         ? ("uvcvideo " + cfg.pinned_usb_vid + ":" + cfg.pinned_usb_pid)
+                         : "uvcvideo (any USB ID)";
+    }
     std::cout << "IR-only / HW pin: " << (cfg.ir_only ? "yes" : "no")
-              << " / " << (cfg.verify_hardware ? (cfg.pinned_usb_vid + ":" + cfg.pinned_usb_pid) : "disabled") << "\n";
+              << " / " << hw_pin_str << "\n";
     std::cout << "Active IR pulse:  " << (cfg.require_ir_pulse ? "required" : "optional")
               << " (min_delta=" << cfg.min_ir_pulse_delta
               << ", ambient_sub=" << (cfg.use_ambient_subtraction ? "on" : "off") << ")\n";

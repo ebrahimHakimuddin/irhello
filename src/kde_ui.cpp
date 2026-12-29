@@ -741,25 +741,31 @@ void MainWindow::buildUi() {
     pam_lay->addLayout(pam_btn_row);
 
     sys_enroll_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("list-add-user")),
-                                      QStringLiteral("Enroll Face into Root PAM Store (pkexec)"),
+                                      QStringLiteral("Enroll Face into System PAM (pkexec)"),
                                       pam_box);
     connect(sys_enroll_btn_, &QPushButton::clicked, this, &MainWindow::onEnrollSystemPam);
     pam_lay->addWidget(sys_enroll_btn_);
+
+    quick_setup_btn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("tools-wizard")),
+                                       QStringLiteral("One-Click Guided Setup (Enroll + Recommended PAM)"),
+                                       pam_box);
+    connect(quick_setup_btn_, &QPushButton::clicked, this, &MainWindow::onQuickGuidedSetup);
+    pam_lay->addWidget(quick_setup_btn_);
 
     sys_lay->addWidget(pam_box);
 
     auto* pam_hint = new QLabel(
         QStringLiteral(
-            "<b>First-time system install (terminal):</b><br>"
-            "<code>cd ~/Development/irhello &amp;&amp; sudo ./scripts/install.sh &amp;&amp; sudo irhello-pam wizard</code><br>"
-            "<small>Audit logs: <code>journalctl -t irhello -f</code></small>"),
+            "<small>Everything above runs graphically via KDE Polkit (<code>pkexec</code>) — no terminal needed. "
+            "Backups are saved in <code>/etc/irhello/pam-backups/</code> and audit logs appear in "
+            "<code>journalctl -t irhello</code>.</small>"),
         sys_tab);
     pam_hint->setWordWrap(true);
     pam_hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     sys_lay->addWidget(pam_hint);
 
     auto* copy_btn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")),
-                                     QStringLiteral("Copy Install & Guided Wizard Command"), sys_tab);
+                                     QStringLiteral("Copy Terminal Wizard Command (Optional)"), sys_tab);
     connect(copy_btn, &QPushButton::clicked, this, &MainWindow::onCopyInstallCmd);
     sys_lay->addWidget(copy_btn);
     sys_lay->addStretch();
@@ -804,10 +810,12 @@ void MainWindow::startCamera() {
 
 void MainWindow::stopCamera() {
     if (!worker_) return;
-    worker_->request_stop();
-    worker_->wait();
-    delete worker_;
+    CameraWorker* w = worker_;
     worker_ = nullptr;
+    w->disconnect(this);
+    w->request_stop();
+    w->wait();
+    w->deleteLater();
 
     video_widget_->clearFeed(QStringLiteral("Camera paused"));
     toggle_cam_btn_->setText(QStringLiteral("Start Camera"));
@@ -1046,19 +1054,23 @@ void MainWindow::refreshSystemStatus() {
             irhello::kRecModelSha256, sha_err);
     auto lo = irhello::check_lockout(username_, cfg_.max_failures, cfg_.lockout_seconds);
 
+    QString hw_pin = (!cfg_.pinned_usb_vid.empty() && !cfg_.pinned_usb_pid.empty())
+                         ? QStringLiteral("uvcvideo %1:%2")
+                               .arg(QString::fromStdString(cfg_.pinned_usb_vid))
+                               .arg(QString::fromStdString(cfg_.pinned_usb_pid))
+                         : QStringLiteral("uvcvideo (anti-loopback)");
     QString html = QStringLiteral(
                        "<table cellspacing='4'>"
                        "<tr><td><b>User:</b></td><td>%1</td></tr>"
-                       "<tr><td><b>Hardware Pin:</b></td><td><code>uvcvideo %2:%3</code> (anti-loopback)</td></tr>"
+                       "<tr><td><b>Hardware Pin:</b></td><td><code>%2</code></td></tr>"
                        "<tr><td><b>Active Liveness:</b></td><td>IR Pulse Delta + Ambient Sub + Sharpness + Anti-Replay</td></tr>"
-                       "<tr><td><b>Model SHA-256:</b></td><td>%4</td></tr>"
-                       "<tr><td><b>Face Store:</b></td><td><code>%5</code> (%6 HMAC-signed)</td></tr>"
-                       "<tr><td><b>Lockout:</b></td><td>%7 (max %8 fails / %9s)</td></tr>"
-                       "<tr><td><b>PAM Module:</b></td><td>%10</td></tr>"
+                       "<tr><td><b>Model SHA-256:</b></td><td>%3</td></tr>"
+                       "<tr><td><b>Face Store:</b></td><td><code>%4</code> (%5 HMAC-signed)</td></tr>"
+                       "<tr><td><b>Lockout:</b></td><td>%6 (max %7 fails / %8s)</td></tr>"
+                       "<tr><td><b>PAM Module:</b></td><td>%9</td></tr>"
                        "</table>")
                        .arg(QString::fromStdString(username_))
-                       .arg(QString::fromStdString(cfg_.pinned_usb_vid))
-                       .arg(QString::fromStdString(cfg_.pinned_usb_pid))
+                       .arg(hw_pin)
                        .arg(models_ok ? QStringLiteral("YuNet + ArcFace R50 (512-d) VERIFIED")
                                       : QStringLiteral("VERIFICATION FAILED"))
                        .arg(QString::fromStdString(cfg_.resolve_store_dir()))
@@ -1103,6 +1115,7 @@ void MainWindow::refreshPamCheckboxes() {
     apply_pam_btn_->setEnabled(installed);
     disable_pam_btn_->setEnabled(installed);
     sys_enroll_btn_->setEnabled(installed);
+    quick_setup_btn_->setEnabled(installed);
 }
 
 void MainWindow::onApplyPamTargets() {
@@ -1202,6 +1215,60 @@ void MainWindow::onEnrollSystemPam() {
     }
 }
 
+void MainWindow::onQuickGuidedSetup() {
+    const std::string cli_tool = find_installed_tool("irhello");
+    const std::string pam_tool = find_installed_tool("irhello-pam");
+    if (cli_tool.empty() || pam_tool.empty()) return;
+
+    auto confirm = QMessageBox::question(
+        this, QStringLiteral("IR Hello — Guided Setup"),
+        QStringLiteral(
+            "This will authenticate once via KDE Polkit (pkexec) to:\n\n"
+            "  1. Enroll your live IR face into the root HMAC-signed PAM store\n"
+            "  2. Run a mandatory live IR verification test\n"
+            "  3. Enable IR Hello on recommended targets: sudo, KDE Lock Screen, and Polkit\n"
+            "     (Boot login stays on password so KWallet auto-unlocks cleanly)\n\n"
+            "Make sure your camera cover is open and you are facing the laptop. Continue?"));
+    if (confirm != QMessageBox::Yes) return;
+
+    const bool was_running = (worker_ != nullptr);
+    stopCamera();
+
+    showBanner(QStringLiteral("Look at the IR camera after entering your password — enrolling, testing & wiring PAM..."),
+               KMessageWidget::Information);
+    QApplication::processEvents();
+
+    const QString quser = QString::fromStdString(username_);
+    const QString qcli = QString::fromStdString(cli_tool);
+    const QString qpam = QString::fromStdString(pam_tool);
+    QString script = QStringLiteral(
+                         "set -e; "
+                         "\"%1\" security-check --user \"%2\"; "
+                         "\"%1\" enroll --user \"%2\" --label primary; "
+                         "\"%1\" test --user \"%2\"; "
+                         "\"%3\" enable recommended")
+                         .arg(qcli, quser, qpam);
+
+    QProcess proc;
+    proc.start(QStringLiteral("pkexec"),
+               {QStringLiteral("/usr/bin/bash"), QStringLiteral("-c"), script});
+    proc.waitForFinished(90000);
+
+    if (was_running) startCamera();
+    refreshSystemStatus();
+
+    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        showBanner(QStringLiteral("Guided setup complete! IR Hello is active for sudo, KDE Lock Screen, and Polkit."),
+                   KMessageWidget::Positive);
+    } else {
+        QString out = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        if (out.isEmpty()) out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+        showBanner(out.isEmpty() ? QStringLiteral("Guided setup was cancelled or failed (PAM unchanged).")
+                                 : out.right(260),
+                   KMessageWidget::Error);
+    }
+}
+
 void MainWindow::onCopyInstallCmd() {
     QString cmd = QStringLiteral(
         "cd ~/Development/irhello && sudo ./scripts/install.sh && sudo irhello-pam wizard");
@@ -1270,7 +1337,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    irhello_ui::MainWindow win(argv[0], config_path);
-    win.show();
+    // KMainWindow sets Qt::WA_DeleteOnClose by default, so it must be heap-allocated.
+    auto* win = new irhello_ui::MainWindow(argv[0], config_path);
+    win->show();
     return app.exec();
 }

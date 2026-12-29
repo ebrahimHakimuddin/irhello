@@ -133,6 +133,7 @@ private slots:
     void onApplyPamTargets();
     void onDisableAllPam();
     void onEnrollSystemPam();
+    void onQuickGuidedSetup();
 
 private:
     void buildUi();
@@ -193,6 +194,7 @@ private:
     QPushButton* apply_pam_btn_ = nullptr;
     QPushButton* disable_pam_btn_ = nullptr;
     QPushButton* sys_enroll_btn_ = nullptr;
+    QPushButton* quick_setup_btn_ = nullptr;
 };
 
 }  // namespace irhello_ui
