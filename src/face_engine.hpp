@@ -45,6 +45,9 @@ public:
                                                const FaceDetection& face,
                                                std::vector<uint8_t>* aligned_out = nullptr) const;
 
+    // 112x112 aligned crop in unmodified camera levels (no contrast stretch); empty on failure
+    static std::vector<uint8_t> align_raw(const Frame& frame, const FaceDetection& face);
+
     static float cosine_similarity(const Embedding& a, const Embedding& b);
 
 private:

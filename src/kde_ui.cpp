@@ -1,4 +1,5 @@
 #include "kde_ui.hpp"
+#include "auth_limits.h"
 #include "liveness.hpp"
 #include "security.hpp"
 
@@ -11,6 +12,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QDoubleSpinBox>
+#include <QEventLoop>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -29,6 +31,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <poll.h>
@@ -43,7 +46,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
+#include <memory>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -105,6 +108,76 @@ std::string find_installed_tool(const std::string& name) {
     if (fs::exists("/usr/bin/" + name)) return "/usr/bin/" + name;
     if (fs::exists("/usr/local/bin/" + name)) return "/usr/local/bin/" + name;
     return "";
+}
+
+struct ToolResult {
+    bool ok = false;     // ran to completion with exit code 0
+    int exit_code = -1;  // -1 if it did not start, crashed or timed out
+    QString out;
+    QString err;
+};
+
+ToolResult run_tool(const QString& program, const QStringList& args, int timeout_ms,
+                    const std::string& input = {}) {
+    auto proc = std::make_unique<QProcess>();
+    QEventLoop loop;
+    bool finished = false;
+    bool failed_to_start = false;
+    bool timed_out = false;
+
+    QObject::connect(proc.get(), &QProcess::finished, &loop,
+                     [&](int, QProcess::ExitStatus) {
+                         finished = true;
+                         loop.quit();
+                     });
+    QObject::connect(proc.get(), &QProcess::errorOccurred, &loop,
+                     [&](QProcess::ProcessError err) {
+                         if (err == QProcess::FailedToStart) {
+                             failed_to_start = true;
+                             loop.quit();
+                         }
+                     });
+
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, [&]() {
+        timed_out = true;
+        loop.quit();
+    });
+
+    proc->start(program, args);
+    if (!input.empty()) proc->write(input.data(), static_cast<qint64>(input.size()));
+    proc->closeWriteChannel();
+
+    if (!finished && !failed_to_start && proc->state() != QProcess::NotRunning) {
+        timer.start(timeout_ms);
+        // Keep Wayland pings & window repainting responsive while blocking duplicate UI clicks
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    }
+    timer.stop();
+
+    ToolResult res;
+    if (failed_to_start || proc->error() == QProcess::FailedToStart) {
+        res.err = QStringLiteral("Could not start %1: %2").arg(program, proc->errorString());
+        return res;
+    }
+    if (timed_out || !finished) {
+        // A pkexec child already runs as root and may ignore our kill(). Let it finish in the
+        // background instead of blocking the UI; callers re-read the real system state afterwards.
+        res.err = QStringLiteral("%1 did not finish in time. Check the current state before retrying.")
+                      .arg(program);
+        QProcess* late = proc.release();
+        QObject::connect(late, &QProcess::finished, late, &QObject::deleteLater);
+        late->kill();
+        return res;
+    }
+    res.out = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+    res.err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+    if (proc->exitStatus() == QProcess::NormalExit) {
+        res.exit_code = proc->exitCode();
+        res.ok = res.exit_code == 0;
+    }
+    return res;
 }
 
 struct DaemonFaceMeta {
@@ -170,15 +243,23 @@ bool query_daemon_models(const std::string& user, std::vector<DaemonFaceMeta>& o
 std::string verify_via_daemon(const std::string& user) {
     int fd = connect_daemon_sock();
     if (fd < 0) return "NO_DAEMON";
-    std::string req = "VERIFY " + user + "\n";
+    std::string req = "VERIFY " + user + " kde\n";
     if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
         ::close(fd);
         return "ERR";
     }
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::milliseconds(IRHELLO_START_TIMEOUT_MS);
     std::string line;
     std::string result = "NO_MATCH";
-    while (read_sock_line(fd, line, 10000)) {
-        if (line == "SCANNING" || line == "COVER_WAIT") continue;
+    while (true) {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (rem <= 0 || !read_sock_line(fd, line, static_cast<int>(rem))) break;
+        if (line == "SCANNING") {
+            deadline = Clock::now() + std::chrono::milliseconds(IRHELLO_PAM_SCAN_WAIT_MS);
+            continue;
+        }
+        if (line == "COVER_WAIT") continue;
         result = line;
         break;
     }
@@ -258,8 +339,8 @@ void CameraWorker::run() {
     int pitch_black_streak = 0;
     bool reported_cover_closed = false;
     auto last_enroll_time = Clock::now() - std::chrono::seconds(1);
-    std::optional<irhello::Frame> last_dark;
-    std::optional<std::vector<uint8_t>> prev_aligned;
+    irhello::DarkFramePair dark_pair;
+    std::optional<irhello::Frame> prev_raw_frame;
 
     while (!stop_.load()) {
         irhello::Frame f;
@@ -302,14 +383,15 @@ void CameraWorker::run() {
         }
 
         if (f.stats.mean <= local_cfg.dark_frame_max_mean) {
-            last_dark = std::move(f);
+            dark_pair.store(std::move(f), frame_idx);
             continue;
         }
         if (!frame_is_usable(f, local_cfg)) continue;
 
         auto t0 = Clock::now();
-        irhello::Frame proc = (local_cfg.use_ambient_subtraction && last_dark.has_value())
-                                  ? irhello::subtract_ir_ambient(f, *last_dark)
+        const irhello::Frame* fresh_dark = dark_pair.adjacent_to(frame_idx);
+        irhello::Frame proc = (local_cfg.use_ambient_subtraction && fresh_dark != nullptr)
+                                  ? irhello::subtract_ir_ambient(f, *fresh_dark)
                                   : f;
         auto norm = irhello::normalize_ir_frame(proc);
 
@@ -341,15 +423,20 @@ void CameraWorker::run() {
                 upd.aligned_face = gray_to_qimage(aligned, 112, 112);
             }
 
+            auto raw_aligned = irhello::FaceEngine::align_raw(f, best);
+            std::optional<std::vector<uint8_t>> prev_raw_aligned;
+            if (prev_raw_frame) {
+                prev_raw_aligned = irhello::FaceEngine::align_raw(*prev_raw_frame, best);
+            }
             auto live = irhello::evaluate_liveness(
-                f, last_dark.has_value() ? &(*last_dark) : nullptr,
-                faces, best, aligned,
-                prev_aligned.has_value() ? &(*prev_aligned) : nullptr, local_cfg);
+                f, fresh_dark, faces, best, aligned, raw_aligned,
+                prev_raw_aligned ? &*prev_raw_aligned : nullptr, local_cfg);
             upd.liveness_ok = live.passed;
             upd.ir_delta = live.ir_delta;
             upd.sharpness = live.sharpness;
             upd.liveness_reason = live.reject_reason;
-            if (aligned.size() == 112 * 112) prev_aligned = aligned;
+            // Like the verifier, compare against the last accepted frame
+            if (live.passed) prev_raw_frame = f;
 
             if (emb) {
                 if (!enrolled_copy.empty()) {
@@ -702,8 +789,8 @@ void MainWindow::buildUi() {
 
     auto* match_row = new QHBoxLayout();
     match_slider_ = new QSlider(Qt::Horizontal, tune_tab);
-    match_slider_->setRange(30, 75);
-    match_slider_->setValue(static_cast<int>(std::lround(cfg_.match_threshold * 100)));
+    match_slider_->setRange(50, 75);
+    match_slider_->setValue(std::max(50, static_cast<int>(std::lround(cfg_.match_threshold * 100))));
     match_val_label_ = new QLabel(QString::number(cfg_.match_threshold, 'f', 2), tune_tab);
     match_val_label_->setMinimumWidth(36);
     match_row->addWidget(match_slider_);
@@ -726,7 +813,7 @@ void MainWindow::buildUi() {
     form->addRow(QStringLiteral("Required matches:"), req_matches_spin_);
 
     timeout_spin_ = new QSpinBox(tune_tab);
-    timeout_spin_->setRange(1000, 8000);
+    timeout_spin_->setRange(1000, IRHELLO_MAX_TIMEOUT_MS);
     timeout_spin_->setSingleStep(250);
     timeout_spin_->setSuffix(QStringLiteral(" ms"));
     timeout_spin_->setValue(cfg_.timeout_ms);
@@ -757,10 +844,6 @@ void MainWindow::buildUi() {
     lid_check_ = new QCheckBox(QStringLiteral("Skip when laptop lid is closed"), tune_tab);
     lid_check_->setChecked(cfg_.check_lid_state);
     tune_lay->addWidget(lid_check_);
-
-    ssh_check_ = new QCheckBox(QStringLiteral("Skip during SSH / remote sessions"), tune_tab);
-    ssh_check_->setChecked(cfg_.skip_ssh);
-    tune_lay->addWidget(ssh_check_);
 
     tune_lay->addStretch();
 
@@ -794,10 +877,14 @@ void MainWindow::buildUi() {
     auto* pam_lay = new QVBoxLayout(pam_box);
 
     pam_sudo_check_ = new QCheckBox(
-        QStringLiteral("Terminal sudo (/etc/pam.d/sudo) — requires Enter consent"), pam_box);
+        QStringLiteral("Terminal sudo (/etc/pam.d/sudo) — opt-in (any app you run could request it)"),
+        pam_box);
+    pam_sudo_check_->setToolTip(QStringLiteral(
+        "Software running under your account can start sudo and press Enter by itself.\n"
+        "If you happen to be looking at the screen, your face would approve it."));
     pam_kde_check_ = new QCheckBox(QStringLiteral("KDE Lock Screen (/etc/pam.d/kde)"), pam_box);
     pam_polkit_check_ = new QCheckBox(
-        QStringLiteral("GUI Admin Prompts (/etc/pam.d/polkit-1) — opt-in (weaker pkexec isolation)"),
+        QStringLiteral("GUI Admin Prompts (/etc/pam.d/polkit-1) — opt-in (any app you run could request it)"),
         pam_box);
     pam_plasmalogin_check_ = new QCheckBox(
         QStringLiteral("Plasma Login Screen (/etc/pam.d/plasmalogin) — KWallet won't auto-unlock"),
@@ -1074,21 +1161,20 @@ void MainWindow::onRemoveSelected() {
     if (!cli_tool.empty() && fs::exists("/run/irhello/auth.sock")) {
         const bool was_running = (worker_ != nullptr);
         stopCamera();
-        QProcess proc;
-        proc.start(QStringLiteral("pkexec"),
+        const ToolResult res = run_tool(QStringLiteral("pkexec"),
                    {QString::fromStdString(cli_tool),
                     QStringLiteral("remove"),
                     QStringLiteral("--user"), QString::fromStdString(username_),
-                    QString::number(id)});
-        proc.waitForFinished(60000);
+                    QString::number(id)}, 60000);
         if (was_running) startCamera();
         reloadEnrolledList();
         refreshSystemStatus();
-        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        if (res.ok) {
             showBanner(QStringLiteral("Removed system PAM face model #%1.").arg(id),
                        KMessageWidget::Information);
         } else {
-            showBanner(QStringLiteral("Removal cancelled or failed."), KMessageWidget::Warning);
+            showBanner(res.err.isEmpty() ? QStringLiteral("Removal cancelled or failed.") : res.err,
+                       KMessageWidget::Warning);
         }
         return;
     }
@@ -1118,21 +1204,20 @@ void MainWindow::onClearAll() {
     if (!cli_tool.empty() && fs::exists("/run/irhello/auth.sock")) {
         const bool was_running = (worker_ != nullptr);
         stopCamera();
-        QProcess proc;
-        proc.start(QStringLiteral("pkexec"),
+        const ToolResult res = run_tool(QStringLiteral("pkexec"),
                    {QString::fromStdString(cli_tool),
                     QStringLiteral("remove"),
                     QStringLiteral("--user"), QString::fromStdString(username_),
-                    QStringLiteral("all")});
-        proc.waitForFinished(60000);
+                    QStringLiteral("all")}, 60000);
         if (was_running) startCamera();
         reloadEnrolledList();
         refreshSystemStatus();
-        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        if (res.ok) {
             showBanner(QStringLiteral("Cleared all system PAM face models."),
                        KMessageWidget::Information);
         } else {
-            showBanner(QStringLiteral("Clear cancelled or failed."), KMessageWidget::Warning);
+            showBanner(res.err.isEmpty() ? QStringLiteral("Clear cancelled or failed.") : res.err,
+                       KMessageWidget::Warning);
         }
         return;
     }
@@ -1158,7 +1243,6 @@ void MainWindow::onTuningChanged() {
     cfg_.min_frame_stdev = min_stdev_spin_->value();
     cfg_.check_privacy_shutter = privacy_check_->isChecked();
     cfg_.check_lid_state = lid_check_->isChecked();
-    cfg_.skip_ssh = ssh_check_->isChecked();
 
     match_val_label_->setText(QString::number(cfg_.match_threshold, 'f', 2));
     detect_val_label_->setText(QString::number(cfg_.detect_threshold, 'f', 2));
@@ -1171,70 +1255,20 @@ void MainWindow::onSaveConfig() {
     const bool sys_installed = !find_installed_tool("irhello").empty() &&
                                fs::exists("/etc/irhello/config.ini");
 
-    std::ostringstream out;
-    out << "# irhello high-security configuration\n\n"
-        << "[camera]\n"
-        << "device_path = " << cfg_.device_path << "\n"
-        << "width = " << cfg_.width << "\n"
-        << "height = " << cfg_.height << "\n"
-        << "ir_only = " << (cfg_.ir_only ? "true" : "false") << "\n"
-        << "verify_hardware = " << (cfg_.verify_hardware ? "true" : "false") << "\n"
-        << "pinned_usb_vid = " << cfg_.pinned_usb_vid << "\n"
-        << "pinned_usb_pid = " << cfg_.pinned_usb_pid << "\n"
-        << "ir_xu_enabled = " << (cfg_.ir_xu_enabled ? "true" : "false") << "\n"
-        << "ir_xu_unit = " << static_cast<int>(cfg_.ir_xu_unit) << "\n"
-        << "ir_xu_selector = " << static_cast<int>(cfg_.ir_xu_selector) << "\n"
-        << "ir_xu_control = " << irhello::to_hex_bytes(cfg_.ir_xu_control) << "\n\n"
-        << "[quality]\n"
-        << "min_frame_mean = " << cfg_.min_frame_mean << "\n"
-        << "max_frame_mean = " << cfg_.max_frame_mean << "\n"
-        << "min_frame_stdev = " << cfg_.min_frame_stdev << "\n"
-        << "dark_frame_max_mean = " << cfg_.dark_frame_max_mean << "\n"
-        << "warmup_frames = " << cfg_.warmup_frames << "\n"
-        << "cover_closed_frames = " << cfg_.cover_closed_frames << "\n"
-        << "cover_closed_max_mean = " << cfg_.cover_closed_max_mean << "\n"
-        << "cover_closed_max_pixel = " << static_cast<int>(cfg_.cover_closed_max_pixel) << "\n"
-        << "cover_wait_ms = " << cfg_.cover_wait_ms << "\n\n"
-        << "[liveness]\n"
-        << "require_ir_pulse = " << (cfg_.require_ir_pulse ? "true" : "false") << "\n"
-        << "use_ambient_subtraction = " << (cfg_.use_ambient_subtraction ? "true" : "false") << "\n"
-        << "min_ir_pulse_delta = " << cfg_.min_ir_pulse_delta << "\n"
-        << "min_face_size = " << cfg_.min_face_size << "\n"
-        << "min_eye_distance = " << cfg_.min_eye_distance << "\n"
-        << "min_sharpness = " << cfg_.min_sharpness << "\n"
-        << "min_temporal_mad = " << cfg_.min_temporal_mad << "\n\n"
-        << "[recognition]\n"
-        << "detect_threshold = " << cfg_.detect_threshold << "\n"
-        << "match_threshold = " << cfg_.match_threshold << "\n"
-        << "required_matches = " << cfg_.required_matches << "\n"
-        << "timeout_ms = " << cfg_.timeout_ms << "\n"
-        << "num_threads = " << cfg_.num_threads << "\n\n"
-        << "[safety]\n"
-        << "max_failures = " << cfg_.max_failures << "\n"
-        << "lockout_seconds = " << cfg_.lockout_seconds << "\n"
-        << "check_privacy_shutter = " << (cfg_.check_privacy_shutter ? "true" : "false") << "\n"
-        << "check_lid_state = " << (cfg_.check_lid_state ? "true" : "false") << "\n"
-        << "skip_ssh = " << (cfg_.skip_ssh ? "true" : "false") << "\n";
-
     if (sys_installed && geteuid() != 0 && config_path_.empty()) {
         const bool was_running = (worker_ != nullptr);
         stopCamera();
         const std::string cli_tool = find_installed_tool("irhello");
-        QProcess proc;
-        proc.start(QStringLiteral("pkexec"),
-                   {QString::fromStdString(cli_tool), QStringLiteral("write-config")});
-        if (proc.waitForStarted(15000)) {
-            std::string payload = out.str();
-            proc.write(payload.data(), static_cast<qint64>(payload.size()));
-            proc.closeWriteChannel();
-            proc.waitForFinished(60000);
-        }
+        const ToolResult res = run_tool(QStringLiteral("pkexec"),
+                                        {QString::fromStdString(cli_tool), QStringLiteral("write-config")},
+                                        60000, cfg_.to_ini());
         if (was_running) startCamera();
-        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        if (res.ok) {
             showBanner(QStringLiteral("Saved validated system configuration to /etc/irhello/config.ini."),
                        KMessageWidget::Positive);
         } else {
-            showBanner(QStringLiteral("Saving system config was cancelled or failed."),
+            showBanner(res.err.isEmpty() ? QStringLiteral("Saving system config was cancelled or failed.")
+                                         : res.err,
                        KMessageWidget::Warning);
         }
         return;
@@ -1255,7 +1289,7 @@ void MainWindow::onSaveConfig() {
                    KMessageWidget::Error);
         return;
     }
-    f << out.str();
+    f << cfg_.to_ini();
     showBanner(QStringLiteral("Saved configuration to %1").arg(QString::fromStdString(target)),
                KMessageWidget::Positive);
 }
@@ -1366,21 +1400,18 @@ void MainWindow::onApplyPamTargets() {
     const bool was_running = (worker_ != nullptr);
     stopCamera();
 
-    QProcess proc;
-    proc.start(QStringLiteral("pkexec"),
+    const ToolResult res = run_tool(QStringLiteral("pkexec"),
                {QString::fromStdString(pam_tool), QStringLiteral("sync"),
                 QStringLiteral("--enable"), en_csv,
-                QStringLiteral("--disable"), dis_csv});
-    proc.waitForFinished(60000);
+                QStringLiteral("--disable"), dis_csv}, 60000);
 
     if (was_running) startCamera();
     refreshSystemStatus();
-    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+    if (res.ok) {
         showBanner(QStringLiteral("Updated PAM targets successfully (backups saved in /etc/irhello/pam-backups)."),
                    KMessageWidget::Positive);
     } else {
-        QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        showBanner(err.isEmpty() ? QStringLiteral("PAM update cancelled or failed.") : err,
+        showBanner(res.err.isEmpty() ? QStringLiteral("PAM update cancelled or failed.") : res.err,
                    KMessageWidget::Warning);
     }
 }
@@ -1390,18 +1421,17 @@ void MainWindow::onDisableAllPam() {
     if (pam_tool.empty()) return;
     const bool was_running = (worker_ != nullptr);
     stopCamera();
-    QProcess proc;
-    proc.start(QStringLiteral("pkexec"),
+    const ToolResult res = run_tool(QStringLiteral("pkexec"),
                {QString::fromStdString(pam_tool),
-                QStringLiteral("disable"), QStringLiteral("all")});
-    proc.waitForFinished(60000);
+                QStringLiteral("disable"), QStringLiteral("all")}, 60000);
     if (was_running) startCamera();
     refreshSystemStatus();
-    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+    if (res.ok) {
         showBanner(QStringLiteral("Disabled IR Hello on all PAM services (clean password-only rollback)."),
                    KMessageWidget::Information);
     } else {
-        showBanner(QStringLiteral("Rollback cancelled or failed."), KMessageWidget::Warning);
+        showBanner(res.err.isEmpty() ? QStringLiteral("Rollback cancelled or failed.") : res.err,
+                   KMessageWidget::Error);
     }
 }
 
@@ -1423,28 +1453,25 @@ void MainWindow::onEnrollSystemPam() {
                KMessageWidget::Information);
     QApplication::processEvents();
 
-    QProcess proc;
-    proc.start(QStringLiteral("pkexec"),
+    const ToolResult res = run_tool(QStringLiteral("pkexec"),
                {QString::fromStdString(cli_tool),
                 QStringLiteral("enroll"),
                 QStringLiteral("--user"), QString::fromStdString(username_),
-                QStringLiteral("--label"), lbl});
-    proc.waitForFinished(60000);
+                QStringLiteral("--label"), lbl}, 60000);
 
     if (was_running) startCamera();
     reloadEnrolledList();
     refreshSystemStatus();
 
-    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+    if (res.ok) {
         showBanner(QStringLiteral("Enrolled HMAC-signed face model into /etc/irhello/users/%1.faces.")
                        .arg(QString::fromStdString(username_)),
                    KMessageWidget::Positive);
-    } else if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 3) {
+    } else if (res.exit_code == 3) {
         showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
                    KMessageWidget::Warning);
     } else {
-        QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        showBanner(err.isEmpty() ? QStringLiteral("System enrollment cancelled or failed.") : err,
+        showBanner(res.err.isEmpty() ? QStringLiteral("System enrollment cancelled or failed.") : res.err,
                    KMessageWidget::Error);
     }
 }
@@ -1466,8 +1493,8 @@ void MainWindow::onQuickGuidedSetup() {
             "  1. Pin your built-in IR camera USB hardware ID\n"
             "  2. Enroll your live IR face into the root HMAC-signed PAM store\n"
             "  3. Run a mandatory live IR verification test\n"
-            "  4. Enable IR Hello on recommended targets: sudo (with Enter consent) and KDE Lock Screen\n"
-            "     (Polkit & boot login stay password-only by default for maximum security)\n\n"
+            "  4. Enable IR Hello for the KDE Lock Screen\n"
+            "     (sudo, admin prompts and boot login keep asking for your password unless you opt in)\n\n"
             "Make sure your camera cover is open and you are facing the laptop. Continue?"));
     if (confirm != QMessageBox::Yes) return;
 
@@ -1478,25 +1505,22 @@ void MainWindow::onQuickGuidedSetup() {
                KMessageWidget::Information);
     QApplication::processEvents();
 
-    QProcess proc;
-    proc.start(QStringLiteral("pkexec"),
+    const ToolResult res = run_tool(QStringLiteral("pkexec"),
                {QString::fromStdString(pam_tool), QStringLiteral("guided-setup"),
-                QStringLiteral("--user"), QString::fromStdString(username_)});
-    proc.waitForFinished(90000);
+                QStringLiteral("--user"), QString::fromStdString(username_)}, 90000);
 
     if (was_running) startCamera();
     reloadEnrolledList();
     refreshSystemStatus();
 
-    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
-        showBanner(QStringLiteral("Guided setup complete! IR Hello is active for sudo and KDE Lock Screen."),
+    if (res.ok) {
+        showBanner(QStringLiteral("Guided setup complete! IR Hello is active for the KDE Lock Screen."),
                    KMessageWidget::Positive);
-    } else if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 3) {
+    } else if (res.exit_code == 3) {
         showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
                    KMessageWidget::Warning);
     } else {
-        QString out = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        if (out.isEmpty()) out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+        const QString out = res.err.isEmpty() ? res.out : res.err;
         showBanner(out.isEmpty() ? QStringLiteral("Guided setup was cancelled or failed (PAM unchanged).")
                                  : out.right(260),
                    KMessageWidget::Error);
@@ -1509,19 +1533,13 @@ void MainWindow::onRunSecurityAudit() {
     const bool was_running = (worker_ != nullptr);
     stopCamera();
 
-    QProcess proc;
-    proc.start(QString::fromStdString(cli_tool),
+    const ToolResult res = run_tool(QString::fromStdString(cli_tool),
                {QStringLiteral("security-check"), QStringLiteral("--user"),
-                QString::fromStdString(username_)});
-    proc.waitForFinished(15000);
-    QString out = QString::fromUtf8(proc.readAllStandardOutput());
-    QString err = QString::fromUtf8(proc.readAllStandardError());
-
-    QProcess sec;
-    sec.start(QStringLiteral("systemd-analyze"),
-              {QStringLiteral("security"), QStringLiteral("irhellod.service")});
-    sec.waitForFinished(5000);
-    QStringList secLines = QString::fromUtf8(sec.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+                QString::fromStdString(username_)}, 15000);
+    QString out = res.out + QStringLiteral("\n");
+    const ToolResult sec = run_tool(QStringLiteral("systemd-analyze"),
+                                    {QStringLiteral("security"), QStringLiteral("irhellod.service")}, 5000);
+    const QStringList secLines = sec.out.split('\n', Qt::SkipEmptyParts);
     if (!secLines.isEmpty()) {
         out += QStringLiteral("\nSystemd sandbox: ") + secLines.last().trimmed() + QStringLiteral("\n");
     }
@@ -1530,10 +1548,10 @@ void MainWindow::onRunSecurityAudit() {
 
     QMessageBox box(this);
     box.setWindowTitle(QStringLiteral("IR Hello — Security & Hardware Audit"));
-    box.setIcon(proc.exitCode() == 0 ? QMessageBox::Information : QMessageBox::Warning);
-    box.setText(proc.exitCode() == 0 ? QStringLiteral("All security checks passed.")
+    box.setIcon(res.ok ? QMessageBox::Information : QMessageBox::Warning);
+    box.setText(res.ok ? QStringLiteral("All security checks passed.")
                                      : QStringLiteral("One or more security checks reported an issue."));
-    box.setDetailedText(out + (err.isEmpty() ? QString() : ("\n" + err)));
+    box.setDetailedText(out + (res.err.isEmpty() ? QString() : ("\n" + res.err)));
     box.exec();
 }
 
@@ -1560,7 +1578,7 @@ int main(int argc, char** argv) {
     KAboutData about(
         QStringLiteral("irhello-ui"),
         QStringLiteral("IR Hello"),
-        QStringLiteral("1.2.0"),
+        QStringLiteral("1.4.0"),
         QStringLiteral("Native KDE IR Face Authentication for Linux"),
         KAboutLicense::MIT);
     KAboutData::setApplicationData(about);

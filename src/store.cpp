@@ -22,6 +22,7 @@ namespace irhello {
 namespace {
 
 constexpr const char* kHmacPrefix = "# HMAC-SHA256:";
+constexpr const char* kHeaderPrefix = "# irhello face embeddings v3-arcface512 user=";
 
 bool is_valid_username(const std::string& u) {
     if (u.empty() || u.size() > 64) return false;
@@ -55,7 +56,7 @@ std::string sanitize_label(const std::string& s) {
 std::string serialize_faces_body(const std::string& username,
                                  const std::vector<StoredFace>& faces) {
     std::ostringstream out;
-    out << "# irhello face embeddings v3-arcface512 user=" << username << "\n";
+    out << kHeaderPrefix << username << "\n";
     out << std::setprecision(7);
     for (const auto& f : faces) {
         out << f.id << '|' << f.created_at << '|' << sanitize_label(f.label) << '|';
@@ -104,7 +105,15 @@ bool FaceStore::load_user_checked(const std::string& username, bool strict_secur
     std::ostringstream body_buf;
     std::string found_hmac;
     std::string line;
+    bool first_line = true;
     while (std::getline(in, line)) {
+        // The signature covers this line, so another user's signed file cannot be renamed to ours
+        if (first_line && line != kHeaderPrefix + username) {
+            err = "Security violation: face store " + path + " was not created for user '" +
+                  username + "'";
+            return false;
+        }
+        first_line = false;
         if (line.rfind(kHmacPrefix, 0) == 0) {
             found_hmac = line.substr(std::strlen(kHmacPrefix));
             continue;
@@ -233,10 +242,17 @@ bool FaceStore::save_user(const std::string& username, const std::vector<StoredF
 
 bool FaceStore::add_face(const std::string& username, const std::string& label,
                          const Embedding& emb, int& out_id, std::string& err) const {
+    std::string path = user_file_path(username);
+    if (path.empty()) {
+        err = "Invalid username: " + username;
+        return false;
+    }
     std::vector<StoredFace> faces;
-    if (!load_user_checked(username, geteuid() == 0 && fs::exists(user_file_path(username)), faces, err)) {
-        // If legacy unsigned file exists during root re-enroll, allow overwriting only if empty
-        if (!faces.empty()) return false;
+    if (fs::exists(path)) {
+        if (!load_user_checked(username, geteuid() == 0, faces, err)) {
+            err += " (run 'irhello remove --user " + username + " all' to reset an unreadable store)";
+            return false;
+        }
     }
     int next_id = 1;
     for (const auto& f : faces) next_id = std::max(next_id, f.id + 1);
@@ -254,7 +270,9 @@ bool FaceStore::add_face(const std::string& username, const std::string& label,
 }
 
 bool FaceStore::remove_face(const std::string& username, int id, std::string& err) const {
-    auto faces = load_user(username);
+    // Root must only ever re-sign models whose existing signature is valid
+    std::vector<StoredFace> faces;
+    if (!load_user_checked(username, geteuid() == 0, faces, err)) return false;
     auto before = faces.size();
     faces.erase(std::remove_if(faces.begin(), faces.end(),
                                [id](const StoredFace& f) { return f.id == id; }),
@@ -274,6 +292,10 @@ bool FaceStore::clear_user(const std::string& username, std::string& err) const 
     }
     std::error_code ec;
     fs::remove(path, ec);
+    if (ec) {
+        err = "Failed to remove " + path + ": " + ec.message();
+        return false;
+    }
     return true;
 }
 

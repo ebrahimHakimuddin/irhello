@@ -77,7 +77,8 @@ if [[ ! -f /etc/irhello/hmac.key ]]; then
     chmod 600 /etc/irhello/hmac.key
 fi
 
-if grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini; then
+if ! grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' /etc/irhello/config.ini ||
+   ! grep -qE '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini; then
     /usr/local/bin/irhello pin-camera || true
 fi
 
@@ -89,6 +90,11 @@ for t in sudo kde polkit-1 plasmalogin; do
         fi
     fi
 done
+
+if grep -qs 'pam_irhello\.so' /etc/pam.d/polkit-1; then
+    echo "WARNING: face approval is enabled for admin prompts (polkit-1). Any program running under your"
+    echo "         account can request one. To switch it off: sudo irhello-pam disable polkit-1"
+fi
 
 systemctl daemon-reload
 systemctl enable --now irhellod.socket

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,9 @@ struct Config {
     double min_face_size = 96.0;
     double min_eye_distance = 32.0;
     double min_sharpness = 18.0;
-    double min_temporal_mad = 1.2;
+    // Mean per-pixel change between lit face crops, in raw 8-bit camera levels. Must stay above
+    // what sensor noise alone produces on a motionless subject (about 0.75 per level of noise).
+    double min_raw_temporal_mad = 1.0;
     double min_eye_contrast = 10.0;
 
     // Recognition settings
@@ -62,7 +65,6 @@ struct Config {
     int lockout_seconds = 300;
     bool check_privacy_shutter = true;
     bool check_lid_state = true;
-    bool skip_ssh = true;
 
     // Paths
     std::string models_dir;
@@ -72,6 +74,13 @@ struct Config {
     static Config load(const std::string& explicit_path = "");
     // Hardened loader for PAM: ignores all env vars and user-writable paths
     static bool load_strict_pam(Config& out, std::string& err);
+
+    // Applies "key = value" lines. A malformed or non-finite value leaves its field unchanged;
+    // the first such key is returned ("" if every value was valid).
+    std::string apply_ini(std::istream& in, bool allow_path_overrides);
+    std::string to_ini() const;
+    // Forces every mandatory check on and clamps every number to a range that keeps it effective
+    void enforce_strict_bounds();
 
     std::string resolve_device_path() const;
     std::string resolve_models_dir(const std::string& argv0 = "") const;

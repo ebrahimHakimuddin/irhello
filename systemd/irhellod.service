@@ -41,7 +41,9 @@ ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectKernelTunables=yes
-ProtectProc=invisible
+# irhellod reads its clients' cgroups to tell local sessions from remote ones. "invisible" hides
+# them from a capability-less root process, and every caller would have to be refused.
+ProtectProc=default
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @raw-io @reboot @swap @clock @cpu-emulation @debug @module @obsolete

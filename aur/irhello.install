@@ -2,16 +2,20 @@ post_install() {
     install -o root -g root -dm755 /etc/irhello
     install -o root -g root -dm700 /etc/irhello/users
     if [ ! -f /etc/irhello/hmac.key ]; then
-        umask 077
-        head -c 32 /dev/urandom > /etc/irhello/hmac.key
+        # Subshell: the umask must not leak into the config file written below
+        (umask 077 && head -c 32 /dev/urandom > /etc/irhello/hmac.key)
         chown root:root /etc/irhello/hmac.key
         chmod 600 /etc/irhello/hmac.key
     fi
 
-    # Auto-pin built-in IR camera USB VID:PID if not pinned yet
+    # Pin the built-in IR camera (USB ID + physical port) unless that is already done
     if [ -x /usr/bin/irhello ] && [ -f /etc/irhello/config.ini ]; then
-        if grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini; then
-            /usr/bin/irhello pin-camera --config /etc/irhello/config.ini >/dev/null 2>&1 || true
+        if ! grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' /etc/irhello/config.ini ||
+           ! grep -qE '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini; then
+            if ! /usr/bin/irhello pin-camera >/dev/null 2>&1; then
+                echo "==> WARNING: could not auto-pin your built-in IR camera; PAM face unlock will stay disabled until you run:"
+                echo "==>              sudo irhello pin-camera"
+            fi
         fi
     fi
 
@@ -41,6 +45,19 @@ post_upgrade() {
                 fi
             fi
         done
+    fi
+
+    if grep -qs 'pam_irhello\.so' /etc/pam.d/polkit-1; then
+        cat <<'EOF'
+==> WARNING: face approval is enabled for admin prompts (polkit-1).
+==>          Any program running under your account can request one, and your face would approve it.
+==>          It is no longer part of the recommended setup. To switch it off:
+==>              sudo irhello-pam disable polkit-1
+EOF
+    fi
+    if grep -qs 'pam_irhello\.so' /etc/pam.d/sudo; then
+        echo "==> NOTE: face approval for sudo is now opt-in for the same reason. Yours stays enabled."
+        echo "==>       To switch it off: sudo irhello-pam disable sudo"
     fi
 
     if command -v systemctl >/dev/null 2>&1; then

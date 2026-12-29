@@ -59,7 +59,8 @@ void print_usage() {
         << "Usage:\n"
         << "  irhello status [--user USER] [--config PATH]\n"
         << "  irhello security-check [--user USER] [--config PATH]\n"
-        << "  irhello pin-camera [--config PATH]   (pins local IR camera USB VID:PID & path)\n"
+        << "  irhello pin-camera [--config PATH]   (pins local IR camera USB VID:PID & path; root always\n"
+        << "                                        writes /etc/irhello/config.ini)\n"
         << "  irhello write-config                 (root-only; reads validated INI from stdin)\n"
         << "  irhello probe [--frames N] [--save PATH] [--config PATH]\n"
         << "  irhello probe-emitter [--config PATH]\n"
@@ -91,7 +92,6 @@ int cmd_status(const irhello::Config& cfg, const std::string& argv0, const std::
               << " required_frames=" << cfg.required_matches
               << " sharpness>=" << cfg.min_sharpness << "\n";
     std::cout << "Lid closed:       " << (irhello::IrCamera::is_lid_closed() ? "yes" : "no") << "\n";
-    std::cout << "SSH session:      " << (irhello::IrCamera::is_ssh_session() ? "yes" : "no") << "\n";
 
     irhello::IrCamera cam;
     std::string err;
@@ -419,8 +419,8 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
     int frame_idx = 0;
     int pitch_black_streak = 0;
     bool saw_lit_frame = false;
-    std::optional<irhello::Frame> last_dark;
-    std::optional<std::vector<uint8_t>> prev_aligned;
+    irhello::DarkFramePair dark_pair;
+    std::optional<std::vector<uint8_t>> prev_raw_aligned;
 
     while (static_cast<int>(collected.size()) < samples && Clock::now() < deadline) {
         irhello::Frame f;
@@ -444,13 +444,14 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
         }
 
         if (frame_is_dark_ambient(f, cfg)) {
-            last_dark = std::move(f);
+            dark_pair.store(std::move(f), frame_idx);
             continue;
         }
         if (!frame_is_usable(f, cfg)) continue;
 
-        irhello::Frame proc = (cfg.use_ambient_subtraction && last_dark.has_value())
-                                  ? irhello::subtract_ir_ambient(f, *last_dark)
+        const irhello::Frame* fresh_dark = dark_pair.adjacent_to(frame_idx);
+        irhello::Frame proc = (cfg.use_ambient_subtraction && fresh_dark != nullptr)
+                                  ? irhello::subtract_ir_ambient(f, *fresh_dark)
                                   : f;
 
         auto faces = engine.detect(proc, static_cast<float>(cfg.detect_threshold));
@@ -461,10 +462,10 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
         auto emb = engine.extract_embedding(proc, *best, &aligned);
         if (!emb) continue;
 
+        auto raw_aligned = irhello::FaceEngine::align_raw(f, *best);
         auto live = irhello::evaluate_liveness(
-            f, last_dark.has_value() ? &(*last_dark) : nullptr,
-            faces, *best, aligned,
-            prev_aligned.has_value() ? &(*prev_aligned) : nullptr, cfg);
+            f, fresh_dark, faces, *best, aligned, raw_aligned,
+            prev_raw_aligned ? &*prev_raw_aligned : nullptr, cfg);
         if (!live.passed) {
             std::cout << "  Skipped frame (" << live.reject_reason << ")\n";
             continue;
@@ -479,7 +480,7 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
             }
         }
 
-        prev_aligned = aligned;
+        prev_raw_aligned = std::move(raw_aligned);
         collected.push_back(*emb);
         std::cout << "  Captured sample " << collected.size() << "/" << samples
                   << " (det=" << std::fixed << std::setprecision(2) << best->score
@@ -535,10 +536,18 @@ int run_verification(const irhello::Config& cfg, const std::string& argv0,
 }
 
 int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_path) {
+    if (geteuid() == 0 && !explicit_cfg_path.empty()) {
+        std::cerr << "pin-camera as root always writes /etc/irhello/config.ini; --config is not allowed.\n";
+        return 1;
+    }
     std::string dev = cfg.resolve_device_path();
     std::string vid, pid, bypath, err;
     if (!irhello::detect_uvc_usb_ids(dev, vid, pid, bypath, err)) {
         std::cerr << "Error detecting IR camera USB ID: " << err << "\n";
+        return 1;
+    }
+    if (bypath.empty()) {
+        std::cerr << "No stable /dev/v4l/by-path/ link exists for " << dev << "; cannot pin it.\n";
         return 1;
     }
 
@@ -577,29 +586,22 @@ int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_p
         if (!found) lines.push_back(k + " = " + v);
     };
 
-    if (!bypath.empty()) set_key("device_path", bypath);
+    set_key("device_path", bypath);
     set_key("verify_hardware", "true");
     set_key("pinned_usb_vid", vid);
     set_key("pinned_usb_pid", pid);
 
     std::error_code ec;
     fs::create_directories(fs::path(target_cfg).parent_path(), ec);
-    std::string tmp = target_cfg + ".tmp";
-    std::ofstream out(tmp, std::ios::trunc);
-    if (!out.is_open()) {
-        std::cerr << "Failed to write " << tmp << " (run with sudo for /etc/irhello/config.ini)\n";
-        return 1;
-    }
-    for (const auto& l : lines) out << l << "\n";
-    out.close();
-    fs::rename(tmp, target_cfg, ec);
-    if (ec) {
-        std::cerr << "Failed to update " << target_cfg << ": " << ec.message() << "\n";
+    std::string content;
+    for (const auto& l : lines) content += l + "\n";
+    if (!irhello::write_file_atomic(target_cfg, content, 0644, err)) {
+        std::cerr << err << " (run with sudo for /etc/irhello/config.ini)\n";
         return 1;
     }
 
     std::cout << "Pinned IR camera in " << target_cfg << ":\n"
-              << "  device_path    = " << (bypath.empty() ? dev : bypath) << "\n"
+              << "  device_path    = " << bypath << "\n"
               << "  pinned_usb_vid = " << vid << "\n"
               << "  pinned_usb_pid = " << pid << "\n";
     return 0;
@@ -611,169 +613,38 @@ int cmd_write_config() {
         return 1;
     }
 
-    // Read bounded INI text from stdin (zero /tmp files -> eliminates TOCTOU)
-    std::string input;
-    char buf[4096];
-    while (std::cin.good() && input.size() < 32768) {
-        std::cin.read(buf, sizeof(buf));
-        input.append(buf, static_cast<size_t>(std::cin.gcount()));
-    }
-    if (input.empty()) {
-        std::cerr << "Empty config on stdin.\n";
+    std::string input(32769, '\0');
+    std::cin.read(input.data(), static_cast<std::streamsize>(input.size()));
+    input.resize(static_cast<size_t>(std::cin.gcount()));
+    if (input.empty() || input.size() > 32768) {
+        std::cerr << "Expected 1 to 32768 bytes of config on stdin.\n";
         return 1;
     }
 
-    // Load current system config to preserve hardware pin if omitted
-    irhello::Config cur = irhello::Config::load();
-
-    // Parse candidate via a temporary file inside root-only /etc/irhello
-    std::error_code ec;
-    fs::create_directories("/etc/irhello", ec);
-    std::string stage = "/etc/irhello/.config.stage." + std::to_string(getpid());
-    ::unlink(stage.c_str());
-    int sfd = ::open(stage.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (sfd < 0) {
-        std::cerr << "Failed staging config.\n";
+    // Start from the installed config: only the settings shown in the UI may change here. Camera
+    // pinning, liveness and lockout values stay exactly as the administrator set them.
+    irhello::Config cfg = irhello::Config::load();
+    irhello::Config submitted = cfg;
+    std::istringstream in(input);
+    if (std::string bad = submitted.apply_ini(in, false); !bad.empty()) {
+        std::cerr << "Invalid value for '" << bad << "'; configuration not changed.\n";
         return 1;
     }
-    ssize_t wr = ::write(sfd, input.data(), input.size());
-    ::close(sfd);
-    if (wr != static_cast<ssize_t>(input.size())) {
-        ::unlink(stage.c_str());
-        std::cerr << "Short write staging config.\n";
-        return 1;
-    }
+    cfg.detect_threshold = submitted.detect_threshold;
+    cfg.match_threshold = submitted.match_threshold;
+    cfg.required_matches = submitted.required_matches;
+    cfg.timeout_ms = submitted.timeout_ms;
+    cfg.cover_wait_ms = submitted.cover_wait_ms;
+    cfg.min_frame_mean = submitted.min_frame_mean;
+    cfg.max_frame_mean = submitted.max_frame_mean;
+    cfg.min_frame_stdev = submitted.min_frame_stdev;
+    cfg.check_privacy_shutter = submitted.check_privacy_shutter;
+    cfg.check_lid_state = submitted.check_lid_state;
+    cfg.enforce_strict_bounds();
 
-    // Parse & enforce safe security bounds before committing
-    irhello::Config cfg;
-    {
-        // Temporarily read staged INI via Config parser logic by reading line by line safely
-        std::ifstream in(stage);
-        std::string line;
-        while (std::getline(in, line)) {
-            auto hash = line.find('#');
-            if (hash != std::string::npos) line = line.substr(0, hash);
-            auto eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            auto trim_s = [](std::string s) {
-                size_t b = 0;
-                while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-                size_t e = s.size();
-                while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
-                return s.substr(b, e - b);
-            };
-            std::string k = trim_s(line.substr(0, eq));
-            std::string v = trim_s(line.substr(eq + 1));
-            auto pbool = [](std::string s) {
-                for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                return s == "1" || s == "true" || s == "yes" || s == "on";
-            };
-            try {
-                if (k == "detect_threshold") cfg.detect_threshold = std::stod(v);
-                else if (k == "match_threshold") cfg.match_threshold = std::stod(v);
-                else if (k == "required_matches") cfg.required_matches = std::stoi(v);
-                else if (k == "timeout_ms") cfg.timeout_ms = std::stoi(v);
-                else if (k == "cover_wait_ms") cfg.cover_wait_ms = std::stoi(v);
-                else if (k == "min_frame_mean") cfg.min_frame_mean = std::stod(v);
-                else if (k == "max_frame_mean") cfg.max_frame_mean = std::stod(v);
-                else if (k == "min_frame_stdev") cfg.min_frame_stdev = std::stod(v);
-                else if (k == "check_privacy_shutter") cfg.check_privacy_shutter = pbool(v);
-                else if (k == "check_lid_state") cfg.check_lid_state = pbool(v);
-                else if (k == "skip_ssh") cfg.skip_ssh = pbool(v);
-            } catch (...) {}
-        }
-    }
-    ::unlink(stage.c_str());
-
-    // Preserve hardware identity & clamp security invariants (cannot be weakened via GUI)
-    cfg.device_path = cur.device_path;
-    cfg.pinned_usb_vid = cur.pinned_usb_vid;
-    cfg.pinned_usb_pid = cur.pinned_usb_pid;
-    cfg.ir_xu_enabled = cur.ir_xu_enabled;
-    cfg.ir_xu_unit = cur.ir_xu_unit;
-    cfg.ir_xu_selector = cur.ir_xu_selector;
-    cfg.ir_xu_control = cur.ir_xu_control;
-    cfg.ir_only = true;
-    cfg.verify_hardware = true;
-    cfg.require_fixed_usb = true;
-    cfg.require_ir_pulse = true;
-    cfg.use_ambient_subtraction = true;
-    cfg.match_threshold = std::clamp(cfg.match_threshold, 0.50, 0.90);
-    cfg.detect_threshold = std::clamp(cfg.detect_threshold, 0.55, 0.95);
-    cfg.required_matches = std::clamp(cfg.required_matches, 2, 6);
-    cfg.timeout_ms = std::clamp(cfg.timeout_ms, 1000, 6000);
-    cfg.cover_wait_ms = std::clamp(cfg.cover_wait_ms, 0, 8000);
-    cfg.min_frame_mean = std::clamp(cfg.min_frame_mean, 5.0, 150.0);
-    cfg.max_frame_mean = std::clamp(cfg.max_frame_mean, 100.0, 250.0);
-    cfg.min_frame_stdev = std::clamp(cfg.min_frame_stdev, 5.0, 100.0);
-
-    std::ostringstream out;
-    out << "# irhello high-security configuration\n\n"
-        << "[camera]\n"
-        << "device_path = " << cfg.device_path << "\n"
-        << "width = " << cfg.width << "\n"
-        << "height = " << cfg.height << "\n"
-        << "ir_only = true\n"
-        << "verify_hardware = true\n"
-        << "require_fixed_usb = true\n"
-        << "pinned_usb_vid = " << cfg.pinned_usb_vid << "\n"
-        << "pinned_usb_pid = " << cfg.pinned_usb_pid << "\n"
-        << "ir_xu_enabled = " << (cfg.ir_xu_enabled ? "true" : "false") << "\n"
-        << "ir_xu_unit = " << static_cast<int>(cfg.ir_xu_unit) << "\n"
-        << "ir_xu_selector = " << static_cast<int>(cfg.ir_xu_selector) << "\n"
-        << "ir_xu_control = " << irhello::to_hex_bytes(cfg.ir_xu_control) << "\n\n"
-        << "[quality]\n"
-        << "min_frame_mean = " << cfg.min_frame_mean << "\n"
-        << "max_frame_mean = " << cfg.max_frame_mean << "\n"
-        << "min_frame_stdev = " << cfg.min_frame_stdev << "\n"
-        << "dark_frame_max_mean = " << cfg.dark_frame_max_mean << "\n"
-        << "warmup_frames = " << cfg.warmup_frames << "\n"
-        << "cover_closed_frames = " << cfg.cover_closed_frames << "\n"
-        << "cover_closed_max_mean = " << cfg.cover_closed_max_mean << "\n"
-        << "cover_closed_max_pixel = " << static_cast<int>(cfg.cover_closed_max_pixel) << "\n"
-        << "cover_wait_ms = " << cfg.cover_wait_ms << "\n\n"
-        << "[liveness]\n"
-        << "require_ir_pulse = true\n"
-        << "use_ambient_subtraction = true\n"
-        << "min_ir_pulse_delta = " << cfg.min_ir_pulse_delta << "\n"
-        << "min_face_size = " << cfg.min_face_size << "\n"
-        << "min_eye_distance = " << cfg.min_eye_distance << "\n"
-        << "min_sharpness = " << cfg.min_sharpness << "\n"
-        << "min_temporal_mad = " << cfg.min_temporal_mad << "\n"
-        << "min_eye_contrast = " << cfg.min_eye_contrast << "\n\n"
-        << "[recognition]\n"
-        << "detect_threshold = " << cfg.detect_threshold << "\n"
-        << "match_threshold = " << cfg.match_threshold << "\n"
-        << "required_matches = " << cfg.required_matches << "\n"
-        << "timeout_ms = " << cfg.timeout_ms << "\n"
-        << "num_threads = " << cfg.num_threads << "\n\n"
-        << "[safety]\n"
-        << "max_failures = " << cfg.max_failures << "\n"
-        << "lockout_seconds = " << cfg.lockout_seconds << "\n"
-        << "check_privacy_shutter = " << (cfg.check_privacy_shutter ? "true" : "false") << "\n"
-        << "check_lid_state = " << (cfg.check_lid_state ? "true" : "false") << "\n"
-        << "skip_ssh = " << (cfg.skip_ssh ? "true" : "false") << "\n";
-
-    std::string final_str = out.str();
-    std::string tmp = "/etc/irhello/.config.ini." + std::to_string(getpid());
-    ::unlink(tmp.c_str());
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        std::cerr << "Failed creating config temp file.\n";
-        return 1;
-    }
-    ssize_t w = ::write(fd, final_str.data(), final_str.size());
-    int crc = ::close(fd);
-    if (w != static_cast<ssize_t>(final_str.size()) || crc != 0) {
-        ::unlink(tmp.c_str());
-        std::cerr << "Failed writing config.\n";
-        return 1;
-    }
-    ::chmod(tmp.c_str(), 0644);
-    fs::rename(tmp, "/etc/irhello/config.ini", ec);
-    if (ec) {
-        ::unlink(tmp.c_str());
-        std::cerr << "Failed installing /etc/irhello/config.ini: " << ec.message() << "\n";
+    std::string err;
+    if (!irhello::write_file_atomic("/etc/irhello/config.ini", cfg.to_ini(), 0644, err)) {
+        std::cerr << err << "\n";
         return 1;
     }
     irhello::audit_log(LOG_INFO, "Updated /etc/irhello/config.ini via validated write-config");
@@ -870,6 +741,9 @@ int main(int argc, char** argv) {
     }
 
     irhello::Config cfg = irhello::Config::load(config_path);
+    if (geteuid() == 0 && (cmd == "test" || cmd == "enroll" || cmd == "security-check")) {
+        cfg.enforce_strict_bounds();
+    }
 
     if (cmd == "status") return cmd_status(cfg, argv[0], user);
     if (cmd == "security-check") return cmd_security_check(cfg, argv[0], user);

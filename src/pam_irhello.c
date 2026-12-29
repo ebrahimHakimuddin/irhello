@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <errno.h>
 #include <poll.h>
@@ -10,16 +10,17 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <systemd/sd-login.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "auth_limits.h"
+#include "session_policy.h"
 
 #ifndef IRHELLO_SOCKET_PATH
 #define IRHELLO_SOCKET_PATH "/run/irhello/auth.sock"
 #endif
 
 #define CONNECT_TIMEOUT_MS 1200
-#define HARD_TIMEOUT_MS    6000
 
 static int is_valid_token(const char* s) {
     if (!s || !*s) return 0;
@@ -41,87 +42,29 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static int verify_local_logind_session(pam_handle_t* pamh, const char* user, const char* service) {
+static int request_is_local(const char* user, const char* service) {
     struct passwd pwd;
     struct passwd* res = NULL;
-    char pbuf[1024];
-    if (getpwnam_r(user, &pwd, pbuf, sizeof(pbuf), &res) != 0 || !res) {
-        return 0;
-    }
-    const uid_t target_uid = pwd.pw_uid;
+    char pbuf[4096];
+    if (getpwnam_r(user, &pwd, pbuf, sizeof(pbuf), &res) != 0 || !res) return 0;
+    const char* why = NULL;
+    return irhello_session_allowed(service, res->pw_uid, -1, &why);
+}
 
-    // 1. Caller is inside a logind session-*.scope (SSH logins, local VTs, display greeters).
-    //    SSH sessions ALWAYS land here and are strictly rejected because is_remote != 0 / no seat0.
-    char* sess = NULL;
-    if (sd_pid_get_session(getpid(), &sess) >= 0 && sess) {
-        int is_remote = sd_session_is_remote(sess);
-        int is_active = sd_session_is_active(sess);
-        char* seat = NULL;
-        int on_seat0 = (sd_session_get_seat(sess, &seat) >= 0 && seat && strcmp(seat, "seat0") == 0);
-        if (seat) free(seat);
-
-        uid_t sess_uid = (uid_t)-1;
-        int got_uid = (sd_session_get_uid(sess, &sess_uid) >= 0);
-
-        char* sclass = NULL;
-        int is_greeter = (sd_session_get_class(sess, &sclass) >= 0 && sclass &&
-                          strcmp(sclass, "greeter") == 0);
-        if (sclass) free(sclass);
-        free(sess);
-
-        if (is_remote != 0 || !on_seat0 || is_active <= 0) {
-            return 0;
-        }
-        if (got_uid && sess_uid == target_uid) {
-            return 1;
-        }
-        // Allow login screen greeter on local seat0 only for plasmalogin/sddm
-        if (is_greeter && service &&
-            (strcmp(service, "plasmalogin") == 0 || strcmp(service, "sddm") == 0)) {
-            return 1;
-        }
-        return 0;
-    }
-
-    // 2. Caller is inside systemd's per-user manager (user@<uid>.service), where modern
-    //    Wayland desktop sessions (KDE Plasma 6 kscreenlocker_greet, Konsole, etc.) run.
-    //    Enforce kernel cgroup owner_uid == target_uid AND that target_uid holds active local seat0.
-    uid_t owner_uid = (uid_t)-1;
-    if (sd_pid_get_owner_uid(getpid(), &owner_uid) >= 0) {
-        if (owner_uid != target_uid) {
-            return 0;
-        }
-        // For sudo from user@<uid>.service, also require an interactive TTY
-        if (service && strcmp(service, "sudo") == 0) {
-            const char* tty = NULL;
-            if (pam_get_item(pamh, PAM_TTY, (const void**)&tty) != PAM_SUCCESS ||
-                !tty || tty[0] == '\0') {
-                return 0;
-            }
-        }
-        char* active_sess = NULL;
-        uid_t active_uid = (uid_t)-1;
-        if (sd_seat_get_active("seat0", &active_sess, &active_uid) >= 0 && active_sess) {
-            int ok = (sd_session_is_remote(active_sess) == 0 && active_uid == target_uid);
-            free(active_sess);
-            return ok;
-        }
-        return 0;
-    }
-
-    // 3. System-service helper (e.g. polkit-agent-helper-1 in system.slice):
-    //    Only permit for polkit-1 when target_uid holds the active local seat0 session.
-    if (service && strcmp(service, "polkit-1") == 0) {
-        char* active_sess = NULL;
-        uid_t active_uid = (uid_t)-1;
-        if (sd_seat_get_active("seat0", &active_sess, &active_uid) >= 0 && active_sess) {
-            int ok = (sd_session_is_remote(active_sess) == 0 && active_uid == target_uid);
-            free(active_sess);
-            return ok;
-        }
-    }
-
-    return 0;
+/* Ask before scanning for sudo. An empty answer means "scan my face". Anything else is the user's
+ * password and is handed on to pam_unix (try_first_pass), so typing it straight away or piping it
+ * into `sudo -S` keeps working. This is a convenience for the person at the keyboard. Software
+ * running as the same user can answer it too, so it is not a security boundary. */
+static int user_wants_scan(pam_handle_t* pamh) {
+    char* resp = NULL;
+    int rc = pam_prompt(pamh, PAM_PROMPT_ECHO_OFF, &resp,
+                        "irhello: Press Enter to scan IR face, or type password: ");
+    if (!resp) return 0;
+    int scan = rc == PAM_SUCCESS && resp[0] == '\0';
+    if (rc == PAM_SUCCESS && !scan) pam_set_item(pamh, PAM_AUTHTOK, resp);
+    explicit_bzero(resp, strlen(resp));
+    free(resp);
+    return scan;
 }
 
 static int connect_nonblocking(const char* path, long long deadline_ms) {
@@ -236,29 +179,18 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         service = "unknown";
     }
 
-    // Kernel-verified logind session binding (immune to `env -u SSH_*` bypasses)
-    if (!verify_local_logind_session(pamh, user, service)) {
-        return PAM_IGNORE;
-    }
+    if (!request_is_local(user, service)) return PAM_IGNORE;
 
-    // Explicit interactive consent for sudo to block silent background malware harvesting
-    if (!no_consent && strcmp(service, "sudo") == 0) {
-        char* resp = NULL;
-        int prc = pam_prompt(pamh, PAM_PROMPT_ECHO_ON, &resp,
-                             "irhello: Press Enter to scan IR face (or 'p' + Enter for password): ");
-        if (prc != PAM_SUCCESS) {
-            if (resp) free(resp);
+    if (strcmp(service, "sudo") == 0) {
+        const char* tty = NULL;
+        if (pam_get_item(pamh, PAM_TTY, (const void**)&tty) != PAM_SUCCESS || !tty || !tty[0]) {
             return PAM_IGNORE;
         }
-        int non_empty = (resp && resp[0] != '\0');
-        if (resp) free(resp);
-        if (non_empty) {
-            return PAM_IGNORE;
-        }
+        if (!no_consent && !user_wants_scan(pamh)) return PAM_IGNORE;
     }
 
-    // Overall deadline starts BEFORE connect() so a flooded daemon can never hang PAM
-    long long deadline = now_ms() + HARD_TIMEOUT_MS;
+    // The deadline starts before connect(), so a flooded or stuck daemon can never hang PAM
+    long long deadline = now_ms() + IRHELLO_START_TIMEOUT_MS;
     int fd = connect_nonblocking(IRHELLO_SOCKET_PATH, deadline);
     if (fd < 0) {
         return PAM_IGNORE;
@@ -275,13 +207,13 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
     char resp[128];
     while (read_line_timeout(fd, resp, sizeof(resp), deadline) > 0) {
         if (strcmp(resp, "SCANNING") == 0) {
+            deadline = now_ms() + IRHELLO_PAM_SCAN_WAIT_MS;
             if (!quiet) {
                 pam_info(pamh, "irhello: Verifying live IR face...");
             }
             continue;
         }
         if (strcmp(resp, "COVER_WAIT") == 0) {
-            deadline = now_ms() + 10000;
             if (!quiet) {
                 pam_info(pamh, "irhello: Camera cover is closed — slide it open now to unlock...");
             }

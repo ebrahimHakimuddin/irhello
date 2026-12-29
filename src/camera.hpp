@@ -52,7 +52,6 @@ public:
 
     // Static hardware checks
     static bool is_lid_closed();
-    static bool is_ssh_session();
 
     // UVC Extension Unit helpers
     bool xu_set_cur(uint8_t unit, uint8_t selector, const std::vector<uint8_t>& payload,

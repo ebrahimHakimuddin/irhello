@@ -43,6 +43,7 @@ VerifyOutcome run_ir_verification(
     const std::string& save_debug_prefix = "",
     FaceEngine* warm_engine = nullptr,
     const std::function<void()>& on_cover_closed = {},
-    const std::function<bool()>& is_cancelled = {});
+    const std::function<bool()>& is_cancelled = {},
+    const std::function<bool()>& is_stopping = {});
 
 }  // namespace irhello

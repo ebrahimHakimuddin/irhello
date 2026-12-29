@@ -56,12 +56,6 @@ bool IrCamera::is_lid_closed() {
     return false;
 }
 
-bool IrCamera::is_ssh_session() {
-    return std::getenv("SSH_CONNECTION") != nullptr ||
-           std::getenv("SSH_CLIENT") != nullptr ||
-           std::getenv("SSH_TTY") != nullptr;
-}
-
 bool IrCamera::open(const Config& cfg, std::string& err) {
     close();
 

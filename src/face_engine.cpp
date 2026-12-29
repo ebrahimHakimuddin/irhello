@@ -108,6 +108,22 @@ Sim2D estimate_similarity_2d(const std::array<Point2f, 5>& src,
     return t;
 }
 
+// Visits every pixel of the 112x112 aligned crop with its bilinear sample from gray
+template <typename Fn>
+void warp_to_reference(const std::vector<uint8_t>& gray, uint32_t w, uint32_t h, const Sim2D& sim,
+                       Fn&& visit) {
+    const float det = sim.a * sim.a + sim.b * sim.b;
+    for (int v = 0; v < kRecSize; ++v) {
+        for (int u = 0; u < kRecSize; ++u) {
+            float dx = static_cast<float>(u) - sim.tx;
+            float dy = static_cast<float>(v) - sim.ty;
+            float sx = (sim.a * dx + sim.b * dy) / det;
+            float sy = (-sim.b * dx + sim.a * dy) / det;
+            visit(static_cast<size_t>(v) * kRecSize + u, sample_bilinear(gray, w, h, sx, sy));
+        }
+    }
+}
+
 }  // namespace
 
 struct FaceEngine::Impl {
@@ -282,31 +298,20 @@ std::optional<Embedding> FaceEngine::extract_embedding(
 
     std::vector<uint8_t> norm = normalize_ir_frame(frame);
     Sim2D sim = estimate_similarity_2d(face.landmarks, kRefLandmarks);
-    const float det = sim.a * sim.a + sim.b * sim.b;
-    if (det < 1e-6f) return std::nullopt;
+    if (sim.a * sim.a + sim.b * sim.b < 1e-6f) return std::nullopt;
 
     const size_t plane = static_cast<size_t>(kRecSize) * kRecSize;
     std::vector<float> input_tensor(3 * plane);
     if (aligned_out) aligned_out->resize(plane);
 
-    for (int v = 0; v < kRecSize; ++v) {
-        for (int u = 0; u < kRecSize; ++u) {
-            float dx = static_cast<float>(u) - sim.tx;
-            float dy = static_cast<float>(v) - sim.ty;
-            float sx = (sim.a * dx + sim.b * dy) / det;
-            float sy = (-sim.b * dx + sim.a * dy) / det;
-            float val = sample_bilinear(norm, frame.width, frame.height, sx, sy);
-            // InsightFace ArcFace normalization: (x - 127.5) / 127.5 -> [-1, +1]
-            float norm_val = (val - 127.5f) / 127.5f;
-            const size_t idx = static_cast<size_t>(v) * kRecSize + u;
-            input_tensor[idx] = norm_val;
-            input_tensor[plane + idx] = norm_val;
-            input_tensor[2 * plane + idx] = norm_val;
-            if (aligned_out) {
-                (*aligned_out)[idx] = static_cast<uint8_t>(std::clamp(val, 0.0f, 255.0f));
-            }
-        }
-    }
+    warp_to_reference(norm, frame.width, frame.height, sim, [&](size_t idx, float val) {
+        // InsightFace ArcFace normalization: (x - 127.5) / 127.5 -> [-1, +1]
+        float norm_val = (val - 127.5f) / 127.5f;
+        input_tensor[idx] = norm_val;
+        input_tensor[plane + idx] = norm_val;
+        input_tensor[2 * plane + idx] = norm_val;
+        if (aligned_out) (*aligned_out)[idx] = static_cast<uint8_t>(std::clamp(val, 0.0f, 255.0f));
+    });
 
     const std::array<int64_t, 4> in_shape = {1, 3, kRecSize, kRecSize};
     Ort::Value in_val = Ort::Value::CreateTensor<float>(
@@ -337,6 +342,17 @@ std::optional<Embedding> FaceEngine::extract_embedding(
     const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
     for (float& v : emb) v *= inv_norm;
     return emb;
+}
+
+std::vector<uint8_t> FaceEngine::align_raw(const Frame& frame, const FaceDetection& face) {
+    std::vector<uint8_t> out;
+    Sim2D sim = estimate_similarity_2d(face.landmarks, kRefLandmarks);
+    if (frame.gray.empty() || sim.a * sim.a + sim.b * sim.b < 1e-6f) return out;
+    out.resize(static_cast<size_t>(kRecSize) * kRecSize);
+    warp_to_reference(frame.gray, frame.width, frame.height, sim, [&](size_t idx, float val) {
+        out[idx] = static_cast<uint8_t>(std::clamp(val + 0.5f, 0.0f, 255.0f));
+    });
+    return out;
 }
 
 float FaceEngine::cosine_similarity(const Embedding& a, const Embedding& b) {

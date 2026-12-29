@@ -43,9 +43,9 @@ HAS_KDE_UI  := $(if $(and $(QT6_MOC),$(QT6_LIBS),$(wildcard /usr/include/KF6/KXm
 CORE_SRCS   := src/security.cpp src/config.cpp src/camera.cpp src/face_engine.cpp src/liveness.cpp src/store.cpp src/verifier.cpp
 CORE_OBJS   := $(CORE_SRCS:src/%.cpp=build/%.o)
 CLI_OBJS    := $(CORE_OBJS) build/main.o
-DAEMON_OBJS := $(CORE_OBJS) build/daemon.o
+DAEMON_OBJS := $(CORE_OBJS) build/session_policy.o build/daemon.o
 
-.PHONY: all clean install
+.PHONY: all check clean install print-ort-lib
 
 all: build/irhello build/irhello-system build/irhellod build/irhellod-system build/pam_irhello.so \
      $(if $(SDL2_LIBS),build/irhello-preview) \
@@ -54,14 +54,16 @@ all: build/irhello build/irhello-system build/irhellod build/irhellod-system bui
 build:
 	mkdir -p build
 
-build/%.o: src/%.cpp | build
+HEADERS := $(wildcard src/*.hpp src/*.h)
+
+build/%.o: src/%.cpp $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) -c $< -o $@
 
 build/irhello: $(CLI_OBJS)
-	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
 
 build/irhello-system: $(CLI_OBJS)
-	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
 
 build/irhellod: $(DAEMON_OBJS)
 	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
@@ -69,29 +71,39 @@ build/irhellod: $(DAEMON_OBJS)
 build/irhellod-system: $(DAEMON_OBJS)
 	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
 
-build/preview.o: src/preview.cpp | build
+build/preview.o: src/preview.cpp $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) $(SDL2_CFLAGS) -c $< -o $@
 
 build/irhello-preview: $(CORE_OBJS) build/preview.o
-	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/preview.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(SDL2_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/preview.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SDL2_LIBS) $(HARDEN_L) -o $@
 
-build/moc_kde_ui.cpp: src/kde_ui.hpp | build
+build/moc_kde_ui.cpp: src/kde_ui.hpp $(HEADERS) | build
 	$(QT6_MOC) $(QT6_CFLAGS) $(KF6_INC) $< -o $@
 
-build/kde_ui.o: src/kde_ui.cpp src/kde_ui.hpp | build
+build/kde_ui.o: src/kde_ui.cpp $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) $(QT6_CFLAGS) $(KF6_INC) -c $< -o $@
 
-build/moc_kde_ui.o: build/moc_kde_ui.cpp | build
+build/moc_kde_ui.o: build/moc_kde_ui.cpp $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) $(QT6_CFLAGS) $(KF6_INC) -c $< -o $@
 
 build/irhello-ui: $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o
-	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
 
 build/irhello-ui-system: $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o
-	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
 
-build/pam_irhello.so: src/pam_irhello.c | build
-	$(CC) $(CFLAGS) -shared $< -lpam $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
+build/session_policy.o: src/session_policy.c src/session_policy.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/pam_irhello.so: src/pam_irhello.c src/auth_limits.h src/session_policy.h build/session_policy.o | build
+	$(CC) $(CFLAGS) -shared $< build/session_policy.o -lpam $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
+
+# Needs no root and never touches the camera, PAM or the installed daemon (see tests/run.sh)
+check: build/irhellod build/irhello $(CORE_OBJS) build/session_policy.o
+	CC="$(CC)" CXX="$(CXX)" tests/run.sh
+
+print-ort-lib:
+	@echo "$(ORT_LIB_DEV)"
 
 install: all
 	install -Dm755 build/irhello-system "$(DESTDIR)$(PREFIX)/bin/irhello"

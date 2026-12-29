@@ -8,7 +8,9 @@
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <utility>
 
+#include "auth_limits.h"
 #include "camera.hpp"
 #include "liveness.hpp"
 #include "security.hpp"
@@ -52,14 +54,10 @@ VerifyOutcome run_ir_verification(
     const std::string& save_debug_prefix,
     FaceEngine* warm_engine,
     const std::function<void()>& on_cover_closed,
-    const std::function<bool()>& is_cancelled) {
+    const std::function<bool()>& is_cancelled,
+    const std::function<bool()>& is_stopping) {
     VerifyOutcome out;
 
-    if (strict_pam && cfg.skip_ssh && IrCamera::is_ssh_session()) {
-        out.status = VerifyStatus::Skip;
-        out.detail = "ssh_session";
-        return out;
-    }
     if (cfg.check_lid_state && IrCamera::is_lid_closed()) {
         if (verbose) std::cout << "Skipped: laptop lid is closed.\n";
         out.status = VerifyStatus::Skip;
@@ -152,7 +150,12 @@ VerifyOutcome run_ir_verification(
         return out;
     }
 
-    auto deadline = t0 + std::chrono::milliseconds(cfg.timeout_ms);
+    // Extending the deadline (cover wait) must never outlast what PAM is prepared to wait
+    const auto budget_end = t0 + std::chrono::milliseconds(IRHELLO_SCAN_BUDGET_MS);
+    auto deadline_in = [budget_end](int ms) {
+        return std::min(Clock::now() + std::chrono::milliseconds(ms), budget_end);
+    };
+    auto deadline = deadline_in(cfg.timeout_ms);
     int frame_idx = 0;
     int dark_frames = 0;
     int pitch_black_streak = 0;
@@ -163,14 +166,24 @@ VerifyOutcome run_ir_verification(
     bool saw_face = false;
     bool saved_debug = false;
 
-    std::optional<Frame> last_dark;
-    int last_dark_frame_idx = -100;
-    std::optional<std::vector<uint8_t>> prev_aligned;
+    DarkFramePair dark_pair;
+    std::optional<Frame> prev_raw_frame;
     std::optional<Embedding> prev_emb;
 
     while (Clock::now() < deadline) {
+        if (is_stopping && is_stopping()) {
+            cam.close();
+            out.status = VerifyStatus::Skip;
+            out.detail = "daemon_stopping";
+            return out;
+        }
         if (is_cancelled && is_cancelled()) {
             cam.close();
+            // Hanging up early must not buy free attempts
+            if (strict_pam && saw_face) {
+                record_auth_failure(user, cfg.max_failures, cfg.lockout_seconds);
+                audit_log(LOG_WARNING, "AUTH ABORTED after a face was seen, counted as a failure, user=" + user);
+            }
             out.status = VerifyStatus::Skip;
             out.detail = "client_disconnected";
             return out;
@@ -192,7 +205,7 @@ VerifyOutcome run_ir_verification(
             if (!waiting_for_cover_open && pitch_black_streak >= cfg.cover_closed_frames) {
                 if (cfg.cover_wait_ms > 0) {
                     waiting_for_cover_open = true;
-                    deadline = Clock::now() + std::chrono::milliseconds(cfg.cover_wait_ms);
+                    deadline = deadline_in(cfg.cover_wait_ms);
                     if (on_cover_closed) on_cover_closed();
                     if (verbose) {
                         std::cout << "Camera cover is closed — slide it open now to unlock (waiting "
@@ -221,7 +234,7 @@ VerifyOutcome run_ir_verification(
             if (waiting_for_cover_open) {
                 // User just slid the cover open! Give full recognition window + fresh AE settle
                 waiting_for_cover_open = false;
-                deadline = Clock::now() + std::chrono::milliseconds(cfg.timeout_ms);
+                deadline = deadline_in(cfg.timeout_ms);
                 if (verbose) {
                     std::cout << "Camera cover opened — verifying face...\n";
                 }
@@ -232,15 +245,16 @@ VerifyOutcome run_ir_verification(
 
         if (frame_is_dark_ambient(f, cfg)) {
             ++dark_frames;
-            last_dark = std::move(f);
-            last_dark_frame_idx = frame_idx;
+            dark_pair.store(std::move(f), frame_idx);
             continue;
         }
+
+        // Every lit frame must earn its place in the streak: it counts as a miss until the match
+        // at the bottom of the loop, so required_matches means consecutive lit frames.
+        const int streak = std::exchange(match_hits, 0);
         if (!frame_is_usable(f, cfg)) continue;
 
-        // Only accept a dark frame captured within the last 2 frames (strict adjacent IR pulse pair)
-        const Frame* fresh_dark =
-            (last_dark.has_value() && (frame_idx - last_dark_frame_idx) <= 2) ? &(*last_dark) : nullptr;
+        const Frame* fresh_dark = dark_pair.adjacent_to(frame_idx);
 
         Frame proc = (cfg.use_ambient_subtraction && fresh_dark != nullptr)
                          ? subtract_ir_ambient(f, *fresh_dark)
@@ -261,10 +275,14 @@ VerifyOutcome run_ir_verification(
         auto emb = engine->extract_embedding(proc, *best, &aligned);
         if (!emb) continue;
 
-        auto live = evaluate_liveness(
-            f, fresh_dark,
-            faces, *best, aligned,
-            prev_aligned.has_value() ? &(*prev_aligned) : nullptr, cfg);
+        auto raw_aligned = FaceEngine::align_raw(f, *best);
+        // Align the previous raw frame using the SAME landmarks so detector jitter cannot look like motion
+        std::optional<std::vector<uint8_t>> prev_raw_aligned;
+        if (prev_raw_frame) {
+            prev_raw_aligned = FaceEngine::align_raw(*prev_raw_frame, *best);
+        }
+        auto live = evaluate_liveness(f, fresh_dark, faces, *best, aligned, raw_aligned,
+                                      prev_raw_aligned ? &*prev_raw_aligned : nullptr, cfg);
 
         if (!save_debug_prefix.empty() && !saved_debug && live.has_dark_pair) {
             std::string serr;
@@ -282,7 +300,11 @@ VerifyOutcome run_ir_verification(
             if (verbose) {
                 std::cout << "  frame " << frame_idx << ": LIVENESS REJECT ("
                           << live.reject_reason << ", dIR=" << std::fixed << std::setprecision(1)
-                          << live.ir_delta << ", sharp=" << live.sharpness << ")\n";
+                          << live.ir_delta << ", sharp=" << live.sharpness
+                          << (live.temporal_mad >= 0
+                                  ? (", mad=" + std::to_string(live.temporal_mad).substr(0, 4))
+                                  : "")
+                          << ")\n";
             }
             continue;
         }
@@ -290,9 +312,8 @@ VerifyOutcome run_ir_verification(
         if (prev_emb.has_value()) {
             float consistency = FaceEngine::cosine_similarity(*prev_emb, *emb);
             if (consistency < 0.70f) {
-                match_hits = 0;
                 prev_emb = *emb;
-                prev_aligned = aligned;
+                prev_raw_frame = f;
                 if (verbose) {
                     std::cout << "  frame " << frame_idx << ": embedding jump (cons="
                               << std::fixed << std::setprecision(3) << consistency << ")\n";
@@ -301,7 +322,7 @@ VerifyOutcome run_ir_verification(
             }
         }
         prev_emb = *emb;
-        prev_aligned = aligned;
+        prev_raw_frame = f;
 
         float top_sim = -1.0f;
         int top_id = -1;
@@ -334,7 +355,7 @@ VerifyOutcome run_ir_verification(
         }
 
         if (is_match) {
-            ++match_hits;
+            match_hits = streak + 1;
             if (match_hits >= cfg.required_matches) {
                 cam.close();
                 out.duration_ms = static_cast<int>(
@@ -358,8 +379,6 @@ VerifyOutcome run_ir_verification(
                 }
                 return out;
             }
-        } else {
-            match_hits = 0;
         }
     }
 

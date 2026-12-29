@@ -87,7 +87,8 @@ LivenessReport evaluate_liveness(
     const std::vector<FaceDetection>& all_faces,
     const FaceDetection& primary_face,
     const std::vector<uint8_t>& aligned_112,
-    const std::vector<uint8_t>* prev_aligned_112,
+    const std::vector<uint8_t>& raw_aligned_112,
+    const std::vector<uint8_t>* prev_raw_aligned_112,
     const Config& cfg) {
     LivenessReport rep;
 
@@ -174,7 +175,8 @@ LivenessReport evaluate_liveness(
         }
     }
 
-    // 4b. Open-eye / corneal IR contrast check around aligned eye reference coordinates
+    // 4b. Eye regions must carry IR texture. Rejects covered eyes and flat prints; it does not
+    //     tell open eyes from closed ones.
     // Right eye ~(38, 52), Left eye ~(74, 52) on 112x112 aligned crop
     {
         constexpr int S = 112;
@@ -197,15 +199,15 @@ LivenessReport evaluate_liveness(
         double e2 = patch_stdev(74, 52, 10, 6);
         rep.eye_contrast = std::min(e1, e2);
         if (rep.eye_contrast < cfg.min_eye_contrast) {
-            rep.reject_reason = "eye-region IR contrast too low (closed eyes or flat print)";
+            rep.reject_reason = "eye-region IR contrast too low (covered eyes or flat print)";
             return rep;
         }
     }
 
-    // 5. Anti-replay non-identicality check vs previous lit frame
-    if (prev_aligned_112 != nullptr && prev_aligned_112->size() == aligned_112.size()) {
-        rep.temporal_mad = compute_crop_mad(aligned_112, *prev_aligned_112);
-        if (rep.temporal_mad < cfg.min_temporal_mad) {
+    // 5. The face must have changed since the last accepted frame by more than sensor noise
+    if (prev_raw_aligned_112 != nullptr) {
+        rep.temporal_mad = compute_crop_mad(raw_aligned_112, *prev_raw_aligned_112);
+        if (rep.temporal_mad < cfg.min_raw_temporal_mad) {
             rep.reject_reason = "static/replayed frame detected";
             return rep;
         }

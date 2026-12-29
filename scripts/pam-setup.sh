@@ -5,6 +5,7 @@ TARGETS=(sudo kde polkit-1 plasmalogin)
 BACKUP_DIR="/etc/irhello/pam-backups"
 PAM_FAILLOCK_LINE="auth       required     pam_faillock.so  preauth  # irhello-managed"
 PAM_LINE="auth       sufficient   pam_irhello.so            # irhello-managed"
+IRHELLO_LINES='pam_irhello\.so|# irhello-managed'
 
 find_irhello_bin() {
     if [[ -x /usr/bin/irhello ]]; then
@@ -29,12 +30,18 @@ Usage:
   sudo irhello-pam wizard [--user USER]
 
 Targets:
-  sudo         Terminal sudo prompts (requires Enter consent before IR scan)
   kde          KDE Plasma lock screen (/etc/pam.d/kde)
-  polkit-1     GUI admin/Polkit dialogs (opt-in; less strict since pkexec shares polkit-1)
+  sudo         Terminal sudo prompts (opt-in, see below)
+  polkit-1     GUI admin/Polkit dialogs (opt-in, see below)
   plasmalogin  Plasma Login Manager boot screen (KWallet won't auto-unlock)
-  recommended  Enables sudo + kde (recommended security posture)
+  recommended  Enables kde only
   all          Enables all four targets
+
+Why sudo and polkit-1 are opt-in:
+  Any program running under your account can start sudo or pkexec, open its own terminal and press
+  Enter. If you are looking at the screen at that moment, your face approves it. irhello refuses
+  while you have a remote login or the screen is locked, but it cannot tell you apart from software
+  running as you. Keep the password for these two if that matters to you.
 EOF
 }
 
@@ -57,26 +64,37 @@ is_valid_username() {
     [[ "$1" =~ ^[a-zA-Z0-9._-]{1,64}$ && "$1" != "." && "$1" != ".." ]]
 }
 
+# grep that treats "could not read the file" as fatal instead of as "no match"
+file_matches() {
+    local rc=0
+    grep -qE -- "$1" "$2" || rc=$?
+    if (( rc > 1 )); then
+        echo "Error: cannot read $2" >&2
+        exit 1
+    fi
+    return "$rc"
+}
+
 # True ONLY when BOTH pam_faillock preauth AND pam_irhello.so are installed
 is_enabled() {
     local t="$1"
     local etc_file="/etc/pam.d/$t"
     [[ -f "$etc_file" ]] &&
-        grep -qE '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+preauth.*# irhello-managed' "$etc_file" &&
-        grep -qE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_irhello\.so' "$etc_file"
+        file_matches '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+preauth.*# irhello-managed' "$etc_file" &&
+        file_matches '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_irhello\.so' "$etc_file"
 }
 
 has_any_irhello_entry() {
     local t="$1"
     local etc_file="/etc/pam.d/$t"
-    [[ -f "$etc_file" ]] && grep -qE 'pam_irhello\.so|# irhello-managed' "$etc_file"
+    [[ -f "$etc_file" ]] && file_matches "$IRHELLO_LINES" "$etc_file"
 }
 
 target_desc() {
     case "$1" in
-        sudo)        echo "Terminal sudo prompts (Enter consent + active local seat0)" ;;
+        sudo)        echo "Terminal sudo prompts (opt-in; any app you run could request it)" ;;
         kde)         echo "KDE Plasma lock screen" ;;
-        polkit-1)    echo "GUI admin prompts (opt-in; weaker isolation for pkexec)" ;;
+        polkit-1)    echo "GUI admin prompts (opt-in; any app you run could request it)" ;;
         plasmalogin) echo "Plasma Login Manager (boot login; KWallet won't auto-unlock)" ;;
     esac
 }
@@ -130,10 +148,11 @@ preflight_enable() {
         exit 1
     fi
 
-    # Require pinned hardware camera before enabling PAM (auto-pin if empty)
-    if grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini ||
-       grep -qE '^pinned_usb_pid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini ||
-       grep -qE '^device_path[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini; then
+    # PAM only works with a camera pinned by USB ID and physical port, so pin it now if it is not
+    local cfg=/etc/irhello/config.ini
+    if ! file_matches '^pinned_usb_vid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' "$cfg" ||
+       ! file_matches '^pinned_usb_pid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' "$cfg" ||
+       ! file_matches '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' "$cfg"; then
         echo "Pinning built-in IR camera USB hardware ID in /etc/irhello/config.ini..."
         if ! "$bin" pin-camera; then
             echo "Error: refused to enable PAM without a pinned built-in IR camera." >&2
@@ -155,6 +174,46 @@ backup_file() {
     local ts
     ts="$(date +%Y%m%d-%H%M%S)"
     cp -a "$src" "${BACKUP_DIR}/${name}.${ts}.bak"
+}
+
+# The auth lines of a PAM file that do not belong to irhello
+foreign_auth_lines() {
+    OURS="$IRHELLO_LINES" awk '$0 !~ ENVIRON["OURS"] && /^[[:space:]]*-?auth[[:space:]]/' "$1"
+}
+
+# write_pam_file FILE [LINE...] rewrites FILE without irhello lines, with LINE... placed first.
+# Losing the original auth lines would leave a stack that accepts anyone, so the result is only
+# installed if every one of them is still there.
+write_pam_file() {
+    local file="$1"
+    shift
+    local added="" l
+    for l in "$@"; do added+="$l"$'\n'; done
+
+    local tmp
+    tmp="$(mktemp "/etc/pam.d/.${file##*/}.irhello.XXXXXX")"
+    if ! OURS="$IRHELLO_LINES" ADDED="$added" awk '
+            NR == 1 && /^#%PAM-1\.0/ { print; printf "%s", ENVIRON["ADDED"]; next }
+            NR == 1 { printf "%s", ENVIRON["ADDED"] }
+            $0 !~ ENVIRON["OURS"] { print }
+        ' "$file" > "$tmp"; then
+        rm -f "$tmp"
+        echo "Error: could not rewrite $file; it was left unchanged." >&2
+        exit 1
+    fi
+
+    local before after
+    before="$(foreign_auth_lines "$file")"
+    after="$(foreign_auth_lines "$tmp")"
+    if [[ -z "$before" || "$before" != "$after" ]]; then
+        rm -f "$tmp"
+        echo "Error: refusing to modify $file: its original auth lines would not be preserved." >&2
+        echo "Earlier versions are in $BACKUP_DIR." >&2
+        exit 1
+    fi
+    chown root:root "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$file"
 }
 
 enable_one() {
@@ -180,37 +239,8 @@ enable_one() {
 
     backup_file "$etc_file" "$t"
 
-    # Strip any legacy/partial irhello lines before cleanly inserting both lines
-    local cleaned
-    cleaned="$(mktemp "/etc/pam.d/.${t}.clean.XXXXXX")"
-    grep -vE 'pam_irhello\.so|# irhello-managed' "$etc_file" > "$cleaned" || true
-
-    local tmp
-    tmp="$(mktemp "/etc/pam.d/.${t}.irhello.XXXXXX")"
-    awk -v fl="$PAM_FAILLOCK_LINE" -v line="$PAM_LINE" '
-        BEGIN { inserted = 0 }
-        /^#%PAM-1\.0/ && !inserted {
-            print $0
-            print fl
-            print line
-            inserted = 1
-            next
-        }
-        { print $0 }
-    ' "$cleaned" > "$tmp"
-
-    if ! head -n 1 "$cleaned" | grep -q '^#%PAM-1\.0'; then
-        {
-            echo "$PAM_FAILLOCK_LINE"
-            echo "$PAM_LINE"
-            cat "$cleaned"
-        } > "$tmp"
-    fi
-
-    rm -f "$cleaned"
-    chown root:root "$tmp"
-    chmod 644 "$tmp"
-    mv "$tmp" "$etc_file"
+    # Drop any legacy/partial irhello lines and put both lines ahead of the existing stack
+    write_pam_file "$etc_file" "$PAM_FAILLOCK_LINE" "$PAM_LINE"
     echo "  [+] $t: ENABLED ($etc_file)"
 }
 
@@ -226,12 +256,7 @@ disable_one() {
 
     backup_file "$etc_file" "$t"
 
-    local tmp
-    tmp="$(mktemp "/etc/pam.d/.${t}.irhello.XXXXXX")"
-    grep -vE 'pam_irhello\.so|# irhello-managed' "$etc_file" > "$tmp" || true
-    chown root:root "$tmp"
-    chmod 644 "$tmp"
-    mv "$tmp" "$etc_file"
+    write_pam_file "$etc_file"
 
     if [[ -f "$usr_file" ]] && cmp -s "$etc_file" "$usr_file"; then
         rm -f "$etc_file"
@@ -244,7 +269,7 @@ disable_one() {
 expand_targets() {
     local arg="$1"
     case "$arg" in
-        recommended) echo "sudo kde" ;;
+        recommended) echo "kde" ;;
         all)         echo "${TARGETS[*]}" ;;
         *)
             if is_valid_target "$arg"; then
@@ -309,7 +334,6 @@ cmd_guided_setup() {
     "$bin" security-check --user "$target_user"
     "$bin" enroll --user "$target_user" --label primary
     "$bin" test --user "$target_user"
-    enable_one sudo
     enable_one kde
 }
 
@@ -367,24 +391,22 @@ cmd_wizard() {
     echo ""
     echo "[Step 4/4] Choose which system prompts should use IR Hello:"
     for t in "${TARGETS[@]}"; do
+        # Enter keeps what is already enabled; otherwise only the lock screen is on by default
         local def="y/N"
-        [[ "$t" == "sudo" || "$t" == "kde" ]] && def="Y/n"
         local cur="disabled"
-        is_enabled "$t" && cur="currently ENABLED"
+        if is_enabled "$t"; then
+            cur="currently ENABLED"
+            def="Y/n"
+        elif [[ "$t" == "kde" ]]; then
+            def="Y/n"
+        fi
         read -r -p "  Enable $t — $(target_desc "$t") [$cur]? [$def]: " ans
         ans="${ans,,}"
-        if [[ "$t" == "sudo" || "$t" == "kde" ]]; then
-            if [[ -z "$ans" || "$ans" == "y" || "$ans" == "yes" ]]; then
-                enable_one "$t"
-            else
-                disable_one "$t"
-            fi
+        [[ -z "$ans" && "$def" == "Y/n" ]] && ans="y"
+        if [[ "$ans" == "y" || "$ans" == "yes" ]]; then
+            enable_one "$t"
         else
-            if [[ "$ans" == "y" || "$ans" == "yes" ]]; then
-                enable_one "$t"
-            else
-                disable_one "$t"
-            fi
+            disable_one "$t"
         fi
     done
 

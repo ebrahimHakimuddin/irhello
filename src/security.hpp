@@ -20,6 +20,10 @@ bool verify_root_owned_secure(const std::string& path, bool require_private,
 bool verify_file_sha256(const std::string& path, const std::string& expected_hex,
                         std::string& err);
 
+// Replaces path in one step via a private temporary file in the same directory
+bool write_file_atomic(const std::string& path, const std::string& content, unsigned mode,
+                       std::string& err);
+
 // HMAC-SHA256 helpers for tamper-evident face stores
 bool ensure_hmac_key(const std::string& key_path, std::vector<uint8_t>& out_key,
                      std::string& err);
@@ -29,6 +33,8 @@ std::string compute_hmac_sha256_hex(const std::vector<uint8_t>& key,
                                     const std::string& data);
 bool constant_time_hex_eq(const std::string& a, const std::string& b);
 
+// True only if the kernel reports the USB device (a sysfs directory) as built into the machine
+bool usb_device_is_fixed(const std::string& usb_dev_dir, std::string& err);
 // Hardware camera identity check using opened fd (TOCTOU-resistant)
 bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
                             const std::string& expected_pid, bool require_fixed_usb,
@@ -36,10 +42,6 @@ bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
 bool detect_uvc_usb_ids(const std::string& dev_path, std::string& out_vid,
                         std::string& out_pid, std::string& out_bypath,
                         std::string& err);
-
-// Logind active local seat0 session verification
-bool verify_active_local_seat_user(uint32_t target_uid, bool allow_greeter_pid,
-                                   int caller_pid, std::string& err);
 
 // Per-user biometric rate-limiting / lockout
 struct LockoutStatus {

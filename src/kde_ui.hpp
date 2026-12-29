@@ -186,7 +186,6 @@ private:
     QDoubleSpinBox* min_stdev_spin_ = nullptr;
     QCheckBox* privacy_check_ = nullptr;
     QCheckBox* lid_check_ = nullptr;
-    QCheckBox* ssh_check_ = nullptr;
 
     // System & PAM tab
     QLabel* system_status_label_ = nullptr;
