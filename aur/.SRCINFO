@@ -1,6 +1,6 @@
 pkgbase = irhello
 	pkgdesc = Native C++20 active-IR face authentication with KDE Plasma 6 UI (100% AI-generated, no guarantees)
-	pkgver = 1.0.1
+	pkgver = 1.0.2
 	pkgrel = 1
 	url = https://github.com/ebrahimHakimuddin/irhello
 	install = irhello.install
@@ -34,10 +34,10 @@ pkgbase = irhello
 	noextract = face_detection_yunet_2023mar.onnx
 	noextract = buffalo_l.zip
 	backup = etc/irhello/config.ini
-	source = irhello-1.0.1.tar.gz::https://github.com/ebrahimHakimuddin/irhello/archive/refs/tags/v1.0.1.tar.gz
+	source = irhello-1.0.2.tar.gz::https://github.com/ebrahimHakimuddin/irhello/archive/refs/tags/v1.0.2.tar.gz
 	source = face_detection_yunet_2023mar.onnx::https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
 	source = buffalo_l.zip::https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
-	sha256sums = 0be170a997d53cc06fa1c64559baf8810ee46ab8840ab5f37721c85d846bc4bd
+	sha256sums = 5cb01dccf916f2c4bcb1aa96ee14f2bb8d545648c48e5e98bb4fb90d7dd92221
 	sha256sums = 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
 	sha256sums = 80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f
 
