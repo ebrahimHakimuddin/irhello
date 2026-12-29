@@ -1,5 +1,6 @@
 #include "security.hpp"
 
+#include <fcntl.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -7,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <syslog.h>
+#include <systemd/sd-login.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -150,22 +152,23 @@ bool ensure_hmac_key(const std::string& key_path, std::vector<uint8_t>& out_key,
         return false;
     }
 
-    std::string tmp = key_path + ".tmp";
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        err = "Failed to write HMAC key: " + tmp;
+    std::string tmp = key_path + ".tmp." + std::to_string(getpid());
+    ::unlink(tmp.c_str());
+    int kfd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (kfd < 0) {
+        err = "Failed to securely create HMAC key: " + tmp;
         return false;
     }
-    out.write(reinterpret_cast<const char*>(out_key.data()),
-              static_cast<std::streamsize>(out_key.size()));
-    out.close();
-    if (!out.good()) {
+    ssize_t written = ::write(kfd, out_key.data(), out_key.size());
+    int close_rc = ::close(kfd);
+    if (written != static_cast<ssize_t>(out_key.size()) || close_rc != 0) {
+        ::unlink(tmp.c_str());
         err = "Failed writing HMAC key bytes";
         return false;
     }
-    ::chmod(tmp.c_str(), 0600);
     fs::rename(tmp, key_path, ec);
     if (ec) {
+        ::unlink(tmp.c_str());
         err = "Failed committing HMAC key: " + ec.message();
         return false;
     }
@@ -210,7 +213,8 @@ bool constant_time_hex_eq(const std::string& a, const std::string& b) {
 }
 
 bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
-                            const std::string& expected_pid, std::string& err) {
+                            const std::string& expected_pid, bool require_fixed_usb,
+                            std::string& err) {
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
         err = "Camera fd is not a character device";
@@ -239,14 +243,23 @@ bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
         return false;
     }
 
+    fs::path usb_dev = v4l_dir / "device" / "..";
+    auto read_trimmed = [](const fs::path& p) -> std::string {
+        std::ifstream f(p);
+        std::string s;
+        std::getline(f, s);
+        return trim_lower(s);
+    };
+
+    if (require_fixed_usb) {
+        std::string rem = read_trimmed(usb_dev / "removable");
+        if (!rem.empty() && rem != "fixed") {
+            err = "Security violation: refusing non-fixed/removable USB camera (removable=" + rem + ")";
+            return false;
+        }
+    }
+
     if (!expected_vid.empty() && !expected_pid.empty()) {
-        fs::path usb_dev = v4l_dir / "device" / "..";
-        auto read_trimmed = [](const fs::path& p) -> std::string {
-            std::ifstream f(p);
-            std::string s;
-            std::getline(f, s);
-            return trim_lower(s);
-        };
         std::string vid = read_trimmed(usb_dev / "idVendor");
         std::string pid = read_trimmed(usb_dev / "idProduct");
         if (vid != trim_lower(expected_vid) || pid != trim_lower(expected_pid)) {
@@ -256,6 +269,53 @@ bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
         }
     }
     return true;
+}
+
+bool verify_active_local_seat_user(uint32_t target_uid, bool allow_greeter_pid,
+                                   int caller_pid, std::string& err) {
+    // 1. Check whether target_uid owns the active local seat0 session right now
+    char* active_sess = nullptr;
+    uid_t active_uid = static_cast<uid_t>(-1);
+    if (sd_seat_get_active("seat0", &active_sess, &active_uid) >= 0 && active_sess) {
+        bool is_remote = (sd_session_is_remote(active_sess) > 0);
+        char* sclass = nullptr;
+        bool is_greeter = false;
+        if (sd_session_get_class(active_sess, &sclass) >= 0 && sclass) {
+            is_greeter = (std::string(sclass) == "greeter");
+            std::free(sclass);
+        }
+        std::free(active_sess);
+
+        if (!is_remote && active_uid == static_cast<uid_t>(target_uid)) {
+            // Also verify caller itself (if in a session) is not a remote session
+            if (caller_pid > 0) {
+                char* csess = nullptr;
+                if (sd_pid_get_session(static_cast<pid_t>(caller_pid), &csess) >= 0 && csess) {
+                    bool caller_remote = (sd_session_is_remote(csess) > 0);
+                    char* cseat = nullptr;
+                    bool on_seat0 = (sd_session_get_seat(csess, &cseat) >= 0 && cseat &&
+                                     std::string(cseat) == "seat0");
+                    if (cseat) std::free(cseat);
+                    std::free(csess);
+                    if (caller_remote || !on_seat0) {
+                        err = "caller session is remote or not on seat0";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (allow_greeter_pid && !is_remote && is_greeter) {
+            return true;
+        }
+
+        err = "target user does not hold the active local seat0 session";
+        return false;
+    }
+
+    err = "no active local seat0 logind session";
+    return false;
 }
 
 bool detect_uvc_usb_ids(const std::string& dev_path, std::string& out_vid,

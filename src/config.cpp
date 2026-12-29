@@ -54,11 +54,18 @@ void parse_config_stream(std::istream& in, Config& cfg, bool allow_path_override
             else if (key == "height") cfg.height = static_cast<uint32_t>(std::stoul(val));
             else if (key == "ir_only") cfg.ir_only = parse_bool(val);
             else if (key == "verify_hardware") cfg.verify_hardware = parse_bool(val);
+            else if (key == "require_fixed_usb") cfg.require_fixed_usb = parse_bool(val);
             else if (key == "pinned_usb_vid") cfg.pinned_usb_vid = val;
             else if (key == "pinned_usb_pid") cfg.pinned_usb_pid = val;
             else if (key == "ir_xu_enabled") cfg.ir_xu_enabled = parse_bool(val);
-            else if (key == "ir_xu_unit") cfg.ir_xu_unit = static_cast<uint8_t>(std::stoul(val, nullptr, 0));
-            else if (key == "ir_xu_selector") cfg.ir_xu_selector = static_cast<uint8_t>(std::stoul(val, nullptr, 0));
+            else if (key == "ir_xu_unit") {
+                unsigned long u = std::stoul(val, nullptr, 0);
+                if (u <= 255) cfg.ir_xu_unit = static_cast<uint8_t>(u);
+            }
+            else if (key == "ir_xu_selector") {
+                unsigned long s = std::stoul(val, nullptr, 0);
+                if (s <= 255) cfg.ir_xu_selector = static_cast<uint8_t>(s);
+            }
             else if (key == "ir_xu_control") {
                 auto parsed = parse_hex_bytes(val);
                 if (!parsed.empty()) cfg.ir_xu_control = std::move(parsed);
@@ -70,7 +77,10 @@ void parse_config_stream(std::istream& in, Config& cfg, bool allow_path_override
             else if (key == "warmup_frames") cfg.warmup_frames = std::stoi(val);
             else if (key == "cover_closed_frames") cfg.cover_closed_frames = std::stoi(val);
             else if (key == "cover_closed_max_mean") cfg.cover_closed_max_mean = std::stod(val);
-            else if (key == "cover_closed_max_pixel") cfg.cover_closed_max_pixel = static_cast<uint8_t>(std::stoul(val));
+            else if (key == "cover_closed_max_pixel") {
+                unsigned long p = std::stoul(val);
+                if (p <= 255) cfg.cover_closed_max_pixel = static_cast<uint8_t>(p);
+            }
             else if (key == "cover_wait_ms") cfg.cover_wait_ms = std::stoi(val);
             else if (key == "require_ir_pulse") cfg.require_ir_pulse = parse_bool(val);
             else if (key == "use_ambient_subtraction") cfg.use_ambient_subtraction = parse_bool(val);
@@ -79,6 +89,7 @@ void parse_config_stream(std::istream& in, Config& cfg, bool allow_path_override
             else if (key == "min_eye_distance") cfg.min_eye_distance = std::stod(val);
             else if (key == "min_sharpness") cfg.min_sharpness = std::stod(val);
             else if (key == "min_temporal_mad") cfg.min_temporal_mad = std::stod(val);
+            else if (key == "min_eye_contrast") cfg.min_eye_contrast = std::stod(val);
             else if (key == "detect_threshold") cfg.detect_threshold = std::stod(val);
             else if (key == "match_threshold") cfg.match_threshold = std::stod(val);
             else if (key == "required_matches") cfg.required_matches = std::stoi(val);
@@ -126,28 +137,27 @@ Config Config::load(const std::string& explicit_path) {
     Config cfg;
 
     std::vector<std::string> candidates;
-    if (!explicit_path.empty()) {
+    if (geteuid() == 0) {
+        // When running as root, ignore IRHELLO_CONFIG / arbitrary paths; only trust /etc/irhello/config.ini
+        candidates.emplace_back("/etc/irhello/config.ini");
+    } else if (!explicit_path.empty()) {
         candidates.push_back(explicit_path);
     } else {
         if (const char* env_cfg = std::getenv("IRHELLO_CONFIG")) {
             candidates.emplace_back(env_cfg);
         }
-        if (geteuid() != 0) {
-            if (const char* home = std::getenv("HOME")) {
-                candidates.emplace_back(std::string(home) + "/.config/irhello/config.ini");
-            }
+        if (const char* home = std::getenv("HOME")) {
+            candidates.emplace_back(std::string(home) + "/.config/irhello/config.ini");
         }
         candidates.emplace_back("/etc/irhello/config.ini");
-        if (geteuid() != 0) {
-            candidates.emplace_back("./config.ini");
-        }
+        candidates.emplace_back("./config.ini");
     }
 
     for (const auto& p : candidates) {
         if (fs::exists(p)) {
             std::ifstream in(p);
             if (in.is_open()) {
-                parse_config_stream(in, cfg, true);
+                parse_config_stream(in, cfg, geteuid() != 0);
                 break;
             }
         }
@@ -168,28 +178,64 @@ bool Config::load_strict_pam(Config& out, std::string& err) {
     }
     parse_config_stream(in, out, false);
 
-    // Enforce hard security floors for PAM regardless of config
+    // Enforce strict security floors & bounds for PAM regardless of config
     out.ir_only = true;
     out.verify_hardware = true;
+    out.require_fixed_usb = true;
+    out.allow_device_fallback = false;
+    out.require_ir_pulse = true;
+    out.use_ambient_subtraction = true;
     out.models_dir = "/usr/share/irhello/models";
     out.store_dir = "/etc/irhello/users";
     out.hmac_key_path = "/etc/irhello/hmac.key";
-    if (out.match_threshold < 0.42) out.match_threshold = 0.42;
-    if (out.required_matches < 2) out.required_matches = 2;
+
+    // Refuse PAM auth if hardware camera is not explicitly pinned (run `irhello pin-camera`)
+    if (out.device_path.empty() || out.pinned_usb_vid.empty() || out.pinned_usb_pid.empty()) {
+        err = "Camera is not pinned in /etc/irhello/config.ini (run 'sudo irhello pin-camera')";
+        return false;
+    }
+
+    out.match_threshold = std::clamp(out.match_threshold, 0.50, 0.90);
+    out.detect_threshold = std::clamp(out.detect_threshold, 0.55, 0.95);
+    out.required_matches = std::clamp(out.required_matches, 2, 6);
+    out.timeout_ms = std::clamp(out.timeout_ms, 1000, 6000);
+    out.cover_wait_ms = std::clamp(out.cover_wait_ms, 0, 8000);
+    out.num_threads = std::clamp(out.num_threads, 1, 8);
+    out.max_failures = std::clamp(out.max_failures, 1, 10);
+    out.lockout_seconds = std::max(out.lockout_seconds, 60);
+    out.min_ir_pulse_delta = std::max(out.min_ir_pulse_delta, 20.0);
+    out.min_sharpness = std::max(out.min_sharpness, 15.0);
+    out.min_temporal_mad = std::max(out.min_temporal_mad, 0.8);
+    out.min_eye_contrast = std::max(out.min_eye_contrast, 8.0);
+    out.min_face_size = std::max(out.min_face_size, 80.0);
+    out.min_eye_distance = std::max(out.min_eye_distance, 28.0);
     return true;
 }
 
 std::string Config::resolve_device_path() const {
-    if (!device_path.empty() && fs::exists(device_path)) {
-        return device_path;
+    if (!device_path.empty()) {
+        if (fs::exists(device_path)) return device_path;
+        if (!allow_device_fallback) return device_path;  // Strict PAM: never silently fall back
     }
+    if (!allow_device_fallback) return "";
+
+    // Dev/pin-camera auto-discovery: match word-boundary "IR" (never lowercase "ir" like "Virtual")
     for (int i = 0; i < 16; ++i) {
         std::string sys_name = "/sys/class/video4linux/video" + std::to_string(i) + "/name";
         std::ifstream f(sys_name);
         if (!f.is_open()) continue;
         std::string name;
         std::getline(f, name);
-        if (name.find("IR") != std::string::npos || name.find("ir") != std::string::npos) {
+        bool has_ir = false;
+        for (size_t pos = name.find("IR"); pos != std::string::npos; pos = name.find("IR", pos + 2)) {
+            bool left_ok = (pos == 0 || !std::isalpha(static_cast<unsigned char>(name[pos - 1])));
+            bool right_ok = (pos + 2 >= name.size() || !std::isalpha(static_cast<unsigned char>(name[pos + 2])));
+            if (left_ok && right_ok) {
+                has_ir = true;
+                break;
+            }
+        }
+        if (has_ir) {
             std::string dev = "/dev/video" + std::to_string(i);
             if (fs::exists(dev)) return dev;
         }

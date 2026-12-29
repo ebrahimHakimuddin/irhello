@@ -54,14 +54,9 @@ namespace irhello_ui {
 namespace {
 
 std::string current_username() {
-    if (const char* sudo_user = std::getenv("SUDO_USER")) {
-        if (*sudo_user) return sudo_user;
-    }
+    // Always derive username from kernel UID (never trust SUDO_USER/USER env vars)
     if (passwd* pw = getpwuid(getuid())) {
-        if (pw->pw_name) return pw->pw_name;
-    }
-    if (const char* user = std::getenv("USER")) {
-        if (*user) return user;
+        if (pw->pw_name && *pw->pw_name) return pw->pw_name;
     }
     return "root";
 }
@@ -798,9 +793,12 @@ void MainWindow::buildUi() {
     auto* pam_box = new QGroupBox(QStringLiteral("Wire Into System Authentication (PAM)"), sys_tab);
     auto* pam_lay = new QVBoxLayout(pam_box);
 
-    pam_sudo_check_ = new QCheckBox(QStringLiteral("Terminal sudo (/etc/pam.d/sudo)"), pam_box);
+    pam_sudo_check_ = new QCheckBox(
+        QStringLiteral("Terminal sudo (/etc/pam.d/sudo) — requires Enter consent"), pam_box);
     pam_kde_check_ = new QCheckBox(QStringLiteral("KDE Lock Screen (/etc/pam.d/kde)"), pam_box);
-    pam_polkit_check_ = new QCheckBox(QStringLiteral("GUI Admin Prompts (/etc/pam.d/polkit-1)"), pam_box);
+    pam_polkit_check_ = new QCheckBox(
+        QStringLiteral("GUI Admin Prompts (/etc/pam.d/polkit-1) — opt-in (weaker pkexec isolation)"),
+        pam_box);
     pam_plasmalogin_check_ = new QCheckBox(
         QStringLiteral("Plasma Login Screen (/etc/pam.d/plasmalogin) — KWallet won't auto-unlock"),
         pam_box);
@@ -1213,26 +1211,18 @@ void MainWindow::onSaveConfig() {
         << "skip_ssh = " << (cfg_.skip_ssh ? "true" : "false") << "\n";
 
     if (sys_installed && geteuid() != 0 && config_path_.empty()) {
-        std::string tmp = "/tmp/irhello_cfg_" + std::to_string(getpid()) + ".ini";
-        {
-            std::ofstream f(tmp, std::ios::trunc);
-            if (!f.is_open()) {
-                showBanner(QStringLiteral("Failed to write temporary config."), KMessageWidget::Error);
-                return;
-            }
-            f << out.str();
-        }
+        const std::string cli_tool = find_installed_tool("irhello");
         QProcess proc;
         proc.start(QStringLiteral("pkexec"),
-                   {QStringLiteral("/usr/bin/install"), QStringLiteral("-o"), QStringLiteral("root"),
-                    QStringLiteral("-g"), QStringLiteral("root"), QStringLiteral("-m"),
-                    QStringLiteral("644"), QString::fromStdString(tmp),
-                    QStringLiteral("/etc/irhello/config.ini")});
-        proc.waitForFinished(60000);
-        std::error_code ec;
-        fs::remove(tmp, ec);
+                   {QString::fromStdString(cli_tool), QStringLiteral("write-config")});
+        if (proc.waitForStarted(15000)) {
+            std::string payload = out.str();
+            proc.write(payload.data(), static_cast<qint64>(payload.size()));
+            proc.closeWriteChannel();
+            proc.waitForFinished(60000);
+        }
         if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
-            showBanner(QStringLiteral("Saved system PAM configuration to /etc/irhello/config.ini."),
+            showBanner(QStringLiteral("Saved validated system configuration to /etc/irhello/config.ini."),
                        KMessageWidget::Positive);
         } else {
             showBanner(QStringLiteral("Saving system config was cancelled or failed."),
@@ -1361,19 +1351,14 @@ void MainWindow::onApplyPamTargets() {
     classify(pam_polkit_check_, QStringLiteral("polkit-1"));
     classify(pam_plasmalogin_check_, QStringLiteral("plasmalogin"));
 
-    const QString qtool = QString::fromStdString(pam_tool);
-    QStringList script_cmds;
-    if (!enable_list.isEmpty()) {
-        script_cmds << (qtool + QStringLiteral(" enable ") + enable_list.join(' '));
-    }
-    if (!disable_list.isEmpty()) {
-        script_cmds << (qtool + QStringLiteral(" disable ") + disable_list.join(' '));
-    }
+    const QString en_csv = enable_list.isEmpty() ? QStringLiteral("none") : enable_list.join(',');
+    const QString dis_csv = disable_list.isEmpty() ? QStringLiteral("none") : disable_list.join(',');
 
     QProcess proc;
     proc.start(QStringLiteral("pkexec"),
-               {QStringLiteral("/usr/bin/bash"), QStringLiteral("-c"),
-                script_cmds.join(QStringLiteral(" && "))});
+               {QString::fromStdString(pam_tool), QStringLiteral("sync"),
+                QStringLiteral("--enable"), en_csv,
+                QStringLiteral("--disable"), dis_csv});
     proc.waitForFinished(60000);
 
     refreshSystemStatus();
@@ -1462,10 +1447,11 @@ void MainWindow::onQuickGuidedSetup() {
         this, QStringLiteral("IR Hello — Guided Setup"),
         QStringLiteral(
             "This will authenticate once via KDE Polkit (pkexec) to:\n\n"
-            "  1. Enroll your live IR face into the root HMAC-signed PAM store\n"
-            "  2. Run a mandatory live IR verification test\n"
-            "  3. Enable IR Hello on recommended targets: sudo, KDE Lock Screen, and Polkit\n"
-            "     (Boot login stays on password so KWallet auto-unlocks cleanly)\n\n"
+            "  1. Pin your built-in IR camera USB hardware ID\n"
+            "  2. Enroll your live IR face into the root HMAC-signed PAM store\n"
+            "  3. Run a mandatory live IR verification test\n"
+            "  4. Enable IR Hello on recommended targets: sudo (with Enter consent) and KDE Lock Screen\n"
+            "     (Polkit & boot login stay password-only by default for maximum security)\n\n"
             "Make sure your camera cover is open and you are facing the laptop. Continue?"));
     if (confirm != QMessageBox::Yes) return;
 
@@ -1476,22 +1462,10 @@ void MainWindow::onQuickGuidedSetup() {
                KMessageWidget::Information);
     QApplication::processEvents();
 
-    const QString quser = QString::fromStdString(username_);
-    const QString qcli = QString::fromStdString(cli_tool);
-    const QString qpam = QString::fromStdString(pam_tool);
-    QString script = QStringLiteral(
-                         "set -e; "
-                         "\"%1\" pin-camera; "
-                         "\"%1\" security-check --user \"%2\"; "
-                         "\"%1\" enroll --user \"%2\" --label primary; "
-                         "\"%1\" test --user \"%2\"; "
-                         "\"%3\" disable recommended; "
-                         "\"%3\" enable recommended")
-                         .arg(qcli, quser, qpam);
-
     QProcess proc;
     proc.start(QStringLiteral("pkexec"),
-               {QStringLiteral("/usr/bin/bash"), QStringLiteral("-c"), script});
+               {QString::fromStdString(pam_tool), QStringLiteral("guided-setup"),
+                QStringLiteral("--user"), QString::fromStdString(username_)});
     proc.waitForFinished(90000);
 
     if (was_running) startCamera();
@@ -1499,7 +1473,7 @@ void MainWindow::onQuickGuidedSetup() {
     refreshSystemStatus();
 
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
-        showBanner(QStringLiteral("Guided setup complete! IR Hello is active for sudo, KDE Lock Screen, and Polkit."),
+        showBanner(QStringLiteral("Guided setup complete! IR Hello is active for sudo and KDE Lock Screen."),
                    KMessageWidget::Positive);
     } else if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 3) {
         showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),

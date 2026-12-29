@@ -10,11 +10,16 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
 
 #include "camera.hpp"
 #include "config.hpp"
@@ -24,19 +29,26 @@
 #include "verifier.hpp"
 
 namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
 
 namespace {
 
 constexpr const char* kDefaultSocketPath = "/run/irhello/auth.sock";
 constexpr int kIdleExitSeconds = 300;
+constexpr int kTotalReqTimeoutMs = 500;
+constexpr int kMaxConcurrentClients = 8;
 
 std::atomic<bool> g_stop{false};
+std::atomic<int> g_active_clients{0};
+std::atomic<bool> g_verify_busy{false};
+std::mutex g_rate_mutex;
+std::unordered_map<uid_t, Clock::time_point> g_last_verify_by_uid;
 
 void handle_signal(int) {
     g_stop.store(true);
 }
 
-bool is_valid_username(const std::string& u) {
+bool is_valid_token(const std::string& u) {
     if (u.empty() || u.size() > 64 || u == "." || u == "..") return false;
     for (char c : u) {
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) {
@@ -55,19 +67,33 @@ void write_all(int fd, const std::string& s) {
     }
 }
 
-bool read_line(int fd, std::string& out, int timeout_ms) {
+// Single total deadline for the entire request line (immune to slow-drip DoS)
+bool read_line_total_timeout(int fd, std::string& out, int total_timeout_ms) {
     out.clear();
-    pollfd pfd{fd, POLLIN, 0};
+    const auto deadline = Clock::now() + std::chrono::milliseconds(total_timeout_ms);
     char ch = 0;
     while (out.size() < 256) {
-        int pr = ::poll(&pfd, 1, timeout_ms);
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (rem <= 0) return false;
+        pollfd pfd{fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, static_cast<int>(rem));
         if (pr <= 0) return false;
         ssize_t n = ::recv(fd, &ch, 1, 0);
         if (n <= 0) return !out.empty();
         if (ch == '\n') return true;
         if (ch != '\r') out.push_back(ch);
     }
-    return true;
+    return false;  // Reject oversized lines
+}
+
+bool is_client_disconnected(int fd) {
+    pollfd pfd{fd, POLLRDHUP | POLLHUP | POLLERR, 0};
+    if (::poll(&pfd, 1, 0) > 0) {
+        if (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int get_systemd_listen_fd() {
@@ -75,7 +101,9 @@ int get_systemd_listen_fd() {
     const char* lfds = std::getenv("LISTEN_FDS");
     if (!lpid || !lfds) return -1;
     if (std::atol(lpid) != static_cast<long>(getpid())) return -1;
-    if (std::atoi(lfds) < 1) return -1;
+    if (std::atoi(lfds) != 1) return -1;
+    struct stat st{};
+    if (::fstat(3, &st) != 0 || !S_ISSOCK(st.st_mode)) return -1;
     return 3;  // SD_LISTEN_FDS_START
 }
 
@@ -107,7 +135,7 @@ int bind_standalone_socket(const std::string& path, std::string& err) {
     }
     ::chmod(path.c_str(), 0666);
 
-    if (::listen(fd, 8) < 0) {
+    if (::listen(fd, 16) < 0) {
         err = std::string("listen() failed: ") + std::strerror(errno);
         ::close(fd);
         return -1;
@@ -115,7 +143,15 @@ int bind_standalone_socket(const std::string& path, std::string& err) {
     return fd;
 }
 
-void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
+void handle_client(int cfd, irhello::FaceEngine* warm_engine) {
+    struct ClientGuard {
+        int fd;
+        ~ClientGuard() {
+            ::close(fd);
+            g_active_clients.fetch_sub(1);
+        }
+    } guard{cfd};
+
     ucred cred{};
     socklen_t clen = sizeof(cred);
     if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0) {
@@ -124,7 +160,7 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
     }
 
     std::string line;
-    if (!read_line(cfd, line, 1000)) {
+    if (!read_line_total_timeout(cfd, line, kTotalReqTimeoutMs)) {
         write_all(cfd, "SKIP\n");
         return;
     }
@@ -136,12 +172,15 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
 
     if (line.rfind("LIST ", 0) == 0) {
         std::string user = line.substr(5);
-        if (!is_valid_username(user)) {
+        if (!is_valid_token(user)) {
             write_all(cfd, "END\n");
             return;
         }
-        passwd* pw = getpwnam(user.c_str());
-        if (!pw || (cred.uid != 0 && cred.uid != pw->pw_uid)) {
+        passwd pwd{};
+        passwd* pw = nullptr;
+        char pbuf[1024];
+        if (getpwnam_r(user.c_str(), &pwd, pbuf, sizeof(pbuf), &pw) != 0 || !pw ||
+            (cred.uid != 0 && cred.uid != pw->pw_uid)) {
             write_all(cfd, "END\n");
             return;
         }
@@ -152,7 +191,6 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
             std::vector<irhello::StoredFace> enrolled;
             if (store.load_user_checked(user, true, enrolled, err)) {
                 for (const auto& f : enrolled) {
-                    // Metadata only — NEVER expose biometric embeddings over the socket
                     write_all(cfd, "MODEL " + std::to_string(f.id) + "|" + f.created_at + "|" +
                                        f.label + "\n");
                 }
@@ -167,22 +205,60 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
         return;
     }
 
-    std::string user = line.substr(7);
-    if (!is_valid_username(user)) {
+    // Parse "VERIFY <user> [service]"
+    std::istringstream iss(line.substr(7));
+    std::string user, service;
+    iss >> user >> service;
+    if (!is_valid_token(user)) {
         write_all(cfd, "SKIP\n");
         return;
     }
 
-    // Peer authorization: only root (sudo, polkit, plasmalogin) OR the target user
-    // themselves (kscreenlocker) may request verification for 'user'.
-    passwd* pw = getpwnam(user.c_str());
-    if (!pw || (cred.uid != 0 && cred.uid != pw->pw_uid)) {
+    // Per-UID rate limit for non-root callers to prevent camera-monopoly DoS
+    if (cred.uid != 0) {
+        std::lock_guard<std::mutex> lk(g_rate_mutex);
+        auto now = Clock::now();
+        auto it = g_last_verify_by_uid.find(cred.uid);
+        if (it != g_last_verify_by_uid.end() &&
+            now - it->second < std::chrono::milliseconds(750)) {
+            write_all(cfd, "BUSY\n");
+            return;
+        }
+        g_last_verify_by_uid[cred.uid] = now;
+    }
+
+    passwd pwd{};
+    passwd* pw = nullptr;
+    char pbuf[1024];
+    if (getpwnam_r(user.c_str(), &pwd, pbuf, sizeof(pbuf), &pw) != 0 || !pw ||
+        (cred.uid != 0 && cred.uid != pw->pw_uid)) {
         irhello::audit_log(LOG_WARNING,
                            "Rejected cross-user auth request from uid=" +
                                std::to_string(cred.uid) + " for user='" + user + "'");
         write_all(cfd, "SKIP\n");
         return;
     }
+
+    // Kernel-verified logind active local seat0 check (prevents remote/SSH/other-user hijacks)
+    bool allow_greeter = (service == "plasmalogin" || service == "sddm");
+    std::string seat_err;
+    if (!irhello::verify_active_local_seat_user(pw->pw_uid, allow_greeter, cred.pid, seat_err)) {
+        irhello::audit_log(LOG_WARNING,
+                           "Rejected auth for user='" + user + "' svc='" + service +
+                               "': " + seat_err);
+        write_all(cfd, "SKIP\n");
+        return;
+    }
+
+    // Only one hardware IR scan at a time — reject concurrent callers immediately with BUSY
+    bool expected = false;
+    if (!g_verify_busy.compare_exchange_strong(expected, true)) {
+        write_all(cfd, "BUSY\n");
+        return;
+    }
+    struct BusyGuard {
+        ~BusyGuard() { g_verify_busy.store(false); }
+    } busy_guard;
 
     irhello::Config cfg;
     std::string err;
@@ -192,7 +268,6 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
         return;
     }
 
-    // Fast pre-check before emitting SCANNING so un-enrolled users feel 0ms delay
     if (cfg.check_lid_state && irhello::IrCamera::is_lid_closed()) {
         write_all(cfd, "SKIP\n");
         return;
@@ -218,12 +293,15 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
         return;
     }
 
-    // Notify PAM client that active IR verification is starting
     write_all(cfd, "SCANNING\n");
 
     auto res = irhello::run_ir_verification(
-        cfg, "", user, false, true, "", &warm_engine,
-        [cfd]() { write_all(cfd, "COVER_WAIT\n"); });
+        cfg, "", user, false, true, "", warm_engine,
+        [cfd]() { write_all(cfd, "COVER_WAIT\n"); },
+        [cfd]() { return g_stop.load() || is_client_disconnected(cfd); });
+
+    if (is_client_disconnected(cfd)) return;
+
     switch (res.status) {
         case irhello::VerifyStatus::Success:
             write_all(cfd, "OK\n");
@@ -262,15 +340,8 @@ int main(int argc, char** argv) {
     signal(SIGTERM, handle_signal);
     signal(SIGPIPE, SIG_IGN);
 
-    irhello::Config init_cfg;
+    irhello::Config init_cfg = irhello::Config::load();
     std::string err;
-    if (!irhello::Config::load_strict_pam(init_cfg, err)) {
-        irhello::audit_log(LOG_CRIT, "irhellod startup failed (config): " + err);
-        std::cerr << "irhellod config error: " << err << "\n";
-        return 1;
-    }
-
-    // Verify SHA-256 and load ONNX models once at startup for fast subsequent unlocks
     irhello::FaceEngine warm_engine;
     if (!warm_engine.init(init_cfg.resolve_models_dir(argv[0]), init_cfg.num_threads, err, true)) {
         irhello::audit_log(LOG_CRIT, "irhellod startup failed (models): " + err);
@@ -299,7 +370,7 @@ int main(int argc, char** argv) {
         int timeout_ms = socket_activated ? (kIdleExitSeconds * 1000) : 5000;
         int pr = ::poll(&pfd, 1, timeout_ms);
         if (pr == 0) {
-            if (socket_activated) break;  // Exit cleanly when idle; systemd restarts on next connect
+            if (socket_activated && g_active_clients.load() == 0) break;
             continue;
         }
         if (pr < 0) {
@@ -309,8 +380,20 @@ int main(int argc, char** argv) {
 
         int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
         if (cfd < 0) continue;
-        handle_client(cfd, warm_engine);
-        ::close(cfd);
+
+        if (g_active_clients.load() >= kMaxConcurrentClients) {
+            write_all(cfd, "BUSY\n");
+            ::close(cfd);
+            continue;
+        }
+
+        g_active_clients.fetch_add(1);
+        std::thread(handle_client, cfd, &warm_engine).detach();
+    }
+
+    // Wait briefly for in-flight client handlers before tearing down warm_engine
+    for (int i = 0; i < 60 && g_active_clients.load() > 0; ++i) {
+        usleep(100000);
     }
 
     ::close(listen_fd);

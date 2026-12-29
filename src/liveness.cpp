@@ -174,6 +174,34 @@ LivenessReport evaluate_liveness(
         }
     }
 
+    // 4b. Open-eye / corneal IR contrast check around aligned eye reference coordinates
+    // Right eye ~(38, 52), Left eye ~(74, 52) on 112x112 aligned crop
+    {
+        constexpr int S = 112;
+        auto patch_stdev = [&](int cx, int cy, int rx, int ry) -> double {
+            double s = 0.0, s2 = 0.0;
+            size_t n = 0;
+            for (int y = std::max(0, cy - ry); y <= std::min(S - 1, cy + ry); ++y) {
+                for (int x = std::max(0, cx - rx); x <= std::min(S - 1, cx + rx); ++x) {
+                    double v = aligned_112[static_cast<size_t>(y) * S + x];
+                    s += v;
+                    s2 += v * v;
+                    ++n;
+                }
+            }
+            if (n == 0) return 0.0;
+            double m = s / static_cast<double>(n);
+            return std::sqrt(std::max(0.0, s2 / static_cast<double>(n) - m * m));
+        };
+        double e1 = patch_stdev(38, 52, 10, 6);
+        double e2 = patch_stdev(74, 52, 10, 6);
+        rep.eye_contrast = std::min(e1, e2);
+        if (rep.eye_contrast < cfg.min_eye_contrast) {
+            rep.reject_reason = "eye-region IR contrast too low (closed eyes or flat print)";
+            return rep;
+        }
+    }
+
     // 5. Anti-replay non-identicality check vs previous lit frame
     if (prev_aligned_112 != nullptr && prev_aligned_112->size() == aligned_112.size()) {
         rep.temporal_mad = compute_crop_mad(aligned_112, *prev_aligned_112);

@@ -4,10 +4,10 @@ PREFIX         ?= /usr/local
 DESTDIR        ?=
 USE_SYSTEM_ORT ?= 0
 
-HARDEN_C := -fstack-protector-strong -D_FORTIFY_SOURCE=2
+HARDEN_C := -fstack-protector-strong -fstack-clash-protection -fcf-protection -D_FORTIFY_SOURCE=2
 HARDEN_L := -Wl,-z,relro,-z,now
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic $(HARDEN_C)
-CFLAGS   ?= -std=c11 -O2 -Wall -Wextra -fPIC $(HARDEN_C)
+override CXXFLAGS += -std=c++20 -O2 -Wall -Wextra -Wpedantic $(HARDEN_C)
+override CFLAGS   += -std=c11 -O2 -Wall -Wextra -fPIC $(HARDEN_C)
 
 # Auto-detect system onnxruntime-cpu (Arch official repo) vs local bundled SDK
 LOCAL_ORT := $(CURDIR)/third_party/onnxruntime
@@ -25,7 +25,8 @@ else
   ORT_LIB_SYS := -L/usr/lib
 endif
 
-CRYPTO_LIBS := -lcrypto
+CRYPTO_LIBS  := -lcrypto
+SYSTEMD_LIBS := -lsystemd
 
 SDL2_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
 SDL2_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null)
@@ -56,25 +57,23 @@ build:
 build/%.o: src/%.cpp | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) -c $< -o $@
 
-# Dev binary (local RPATH when bundled SDK is present)
 build/irhello: $(CLI_OBJS)
-	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
 
-# Hardened system binary (zero user-writable RPATH)
 build/irhello-system: $(CLI_OBJS)
-	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
 
 build/irhellod: $(DAEMON_OBJS)
-	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
 
 build/irhellod-system: $(DAEMON_OBJS)
-	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
 
 build/preview.o: src/preview.cpp | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) $(SDL2_CFLAGS) -c $< -o $@
 
 build/irhello-preview: $(CORE_OBJS) build/preview.o
-	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/preview.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SDL2_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/preview.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(SDL2_LIBS) $(HARDEN_L) -o $@
 
 build/moc_kde_ui.cpp: src/kde_ui.hpp | build
 	$(QT6_MOC) $(QT6_CFLAGS) $(KF6_INC) $< -o $@
@@ -86,13 +85,13 @@ build/moc_kde_ui.o: build/moc_kde_ui.cpp | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) $(QT6_CFLAGS) $(KF6_INC) -c $< -o $@
 
 build/irhello-ui: $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o
-	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
 
 build/irhello-ui-system: $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o
-	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
+	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(SYSTEMD_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
 
 build/pam_irhello.so: src/pam_irhello.c | build
-	$(CC) $(CFLAGS) -shared $< -lpam $(HARDEN_L) -o $@
+	$(CC) $(CFLAGS) -shared $< -lpam $(SYSTEMD_LIBS) $(HARDEN_L) -o $@
 
 install: all
 	install -Dm755 build/irhello-system "$(DESTDIR)$(PREFIX)/bin/irhello"
@@ -102,6 +101,7 @@ install: all
 	install -Dm644 systemd/irhellod.socket "$(DESTDIR)/usr/lib/systemd/system/irhellod.socket"
 	sed "s|/usr/bin/irhellod|$(PREFIX)/bin/irhellod|g" systemd/irhellod.service > build/irhellod.service.inst
 	install -Dm644 build/irhellod.service.inst "$(DESTDIR)/usr/lib/systemd/system/irhellod.service"
+	install -Dm644 systemd/irhello-restart.hook "$(DESTDIR)/usr/share/libalpm/hooks/irhello-restart.hook"
 	install -Dm644 config.ini "$(DESTDIR)/etc/irhello/config.ini"
 	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/irhello/LICENSE"
 	if [ -x build/irhello-ui-system ]; then \

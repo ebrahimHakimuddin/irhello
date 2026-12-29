@@ -15,6 +15,7 @@ struct LivenessReport {
     bool has_dark_pair = false;
     double ir_delta = 0.0;        // Face-ROI brightness delta (lit - dark)
     double sharpness = 0.0;       // Laplacian variance on 112x112 aligned IR face
+    double eye_contrast = 0.0;    // Local IR stdev across eye regions (open-eye/corneal check)
     double temporal_mad = -1.0;   // Frame-to-frame pixel delta vs previous lit face
     double eye_distance = 0.0;
     std::string reject_reason;

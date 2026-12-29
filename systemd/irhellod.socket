@@ -5,6 +5,7 @@ Description=IR Hello Biometric Authentication Socket
 ListenStream=/run/irhello/auth.sock
 SocketMode=0666
 DirectoryMode=0755
+Backlog=16
 
 [Install]
 WantedBy=sockets.target

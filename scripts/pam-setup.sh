@@ -24,15 +24,16 @@ Usage:
   irhello-pam status
   sudo irhello-pam enable  <sudo|kde|polkit-1|plasmalogin|recommended|all>
   sudo irhello-pam disable <sudo|kde|polkit-1|plasmalogin|all>
-  sudo irhello-pam wizard  [--user USER]
+  sudo irhello-pam sync --enable <csv|none> --disable <csv|none>
+  sudo irhello-pam guided-setup --user <USER>
+  sudo irhello-pam wizard [--user USER]
 
 Targets:
-  sudo         Terminal sudo prompts (/etc/pam.d/sudo)
+  sudo         Terminal sudo prompts (requires Enter consent before IR scan)
   kde          KDE Plasma lock screen (/etc/pam.d/kde)
-  polkit-1     GUI admin/Polkit dialogs (/etc/pam.d/polkit-1)
-  plasmalogin  Plasma Login Manager boot screen (/etc/pam.d/plasmalogin)
-               Note: KWallet will not auto-unlock on passwordless boot login.
-  recommended  Enables sudo + kde + polkit-1 (keeps password at boot for KWallet)
+  polkit-1     GUI admin/Polkit dialogs (opt-in; less strict since pkexec shares polkit-1)
+  plasmalogin  Plasma Login Manager boot screen (KWallet won't auto-unlock)
+  recommended  Enables sudo + kde (recommended security posture)
   all          Enables all four targets
 EOF
 }
@@ -52,17 +53,30 @@ is_valid_target() {
     return 1
 }
 
+is_valid_username() {
+    [[ "$1" =~ ^[a-zA-Z0-9._-]{1,64}$ && "$1" != "." && "$1" != ".." ]]
+}
+
+# True ONLY when BOTH pam_faillock preauth AND pam_irhello.so are installed
 is_enabled() {
     local t="$1"
     local etc_file="/etc/pam.d/$t"
-    [[ -f "$etc_file" ]] && grep -qE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_irhello\.so' "$etc_file"
+    [[ -f "$etc_file" ]] &&
+        grep -qE '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+preauth.*# irhello-managed' "$etc_file" &&
+        grep -qE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_irhello\.so' "$etc_file"
+}
+
+has_any_irhello_entry() {
+    local t="$1"
+    local etc_file="/etc/pam.d/$t"
+    [[ -f "$etc_file" ]] && grep -qE 'pam_irhello\.so|# irhello-managed' "$etc_file"
 }
 
 target_desc() {
     case "$1" in
-        sudo)        echo "Terminal sudo prompts" ;;
+        sudo)        echo "Terminal sudo prompts (Enter consent + active local seat0)" ;;
         kde)         echo "KDE Plasma lock screen" ;;
-        polkit-1)    echo "GUI admin prompts (Polkit)" ;;
+        polkit-1)    echo "GUI admin prompts (opt-in; weaker isolation for pkexec)" ;;
         plasmalogin) echo "Plasma Login Manager (boot login; KWallet won't auto-unlock)" ;;
     esac
 }
@@ -72,7 +86,7 @@ cmd_status() {
     if [[ -f /usr/lib/security/pam_irhello.so ]]; then
         echo "PAM module:  installed (/usr/lib/security/pam_irhello.so)"
     else
-        echo "PAM module:  NOT installed (run sudo ./scripts/install.sh first)"
+        echo "PAM module:  NOT installed"
     fi
     local bin
     bin="$(find_irhello_bin)"
@@ -87,40 +101,50 @@ cmd_status() {
         echo "Auth socket: INACTIVE (enable with: sudo systemctl enable --now irhellod.socket)"
     fi
     echo ""
-    printf "  %-13s %-10s %s\n" "TARGET" "STATUS" "DESCRIPTION"
-    printf "  %-13s %-10s %s\n" "------" "------" "-----------"
+    printf "  %-13s %-14s %s\n" "TARGET" "STATUS" "DESCRIPTION"
+    printf "  %-13s %-14s %s\n" "------" "------" "-----------"
     for t in "${TARGETS[@]}"; do
         local st="disabled"
         if is_enabled "$t"; then
             st="ENABLED"
+        elif has_any_irhello_entry "$t"; then
+            st="NEEDS-REPAIR"
         fi
-        printf "  %-13s %-10s %s\n" "$t" "$st" "$(target_desc "$t")"
+        printf "  %-13s %-14s %s\n" "$t" "$st" "$(target_desc "$t")"
     done
 }
 
 preflight_enable() {
     if [[ ! -f /usr/lib/security/pam_irhello.so ]]; then
-        echo "Error: /usr/lib/security/pam_irhello.so is missing. Run 'sudo ./scripts/install.sh' first." >&2
+        echo "Error: /usr/lib/security/pam_irhello.so is missing." >&2
         exit 1
     fi
-    if [[ -z "$(find_irhello_bin)" ]]; then
-        echo "Error: irhello binary is missing (/usr/bin/irhello or /usr/local/bin/irhello). Install irhello first." >&2
+    local bin
+    bin="$(find_irhello_bin)"
+    if [[ -z "$bin" ]]; then
+        echo "Error: irhello binary is missing." >&2
         exit 1
     fi
     if [[ ! -f /etc/irhello/config.ini || ! -f /etc/irhello/hmac.key ]]; then
-        echo "Error: /etc/irhello/config.ini or hmac.key missing. Re-run 'sudo ./scripts/install.sh'." >&2
+        echo "Error: /etc/irhello/config.ini or hmac.key missing." >&2
         exit 1
     fi
+
+    # Require pinned hardware camera before enabling PAM (auto-pin if empty)
+    if grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini ||
+       grep -qE '^pinned_usb_pid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini ||
+       grep -qE '^device_path[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini; then
+        echo "Pinning built-in IR camera USB hardware ID in /etc/irhello/config.ini..."
+        if ! "$bin" pin-camera; then
+            echo "Error: refused to enable PAM without a pinned built-in IR camera." >&2
+            exit 1
+        fi
+    fi
+
     if [[ -f /usr/lib/systemd/system/irhellod.socket ]] && ! systemctl is-active --quiet irhellod.socket; then
-        echo "Enabling irhellod.socket for sandbox-safe PAM auth (sudo, polkit, KDE lock screen)..."
+        echo "Enabling irhellod.socket..."
         systemctl daemon-reload
         systemctl enable --now irhellod.socket
-    fi
-    local user="${SUDO_USER:-${PKEXEC_UID:+$(id -nu "$PKEXEC_UID" 2>/dev/null || true)}}"
-    if [[ -n "$user" && ! -f "/etc/irhello/users/${user}.faces" ]]; then
-        echo "Warning: no root-enrolled face found yet at /etc/irhello/users/${user}.faces."
-        echo "         PAM will safely fall back to password until you run:"
-        echo "           sudo irhello enroll --user ${user} --label primary"
     fi
 }
 
@@ -139,7 +163,7 @@ enable_one() {
     local usr_file="/usr/lib/pam.d/$t"
 
     if is_enabled "$t"; then
-        echo "  [=] $t: already enabled"
+        echo "  [=] $t: already enabled (with faillock preauth)"
         return 0
     fi
 
@@ -156,6 +180,11 @@ enable_one() {
 
     backup_file "$etc_file" "$t"
 
+    # Strip any legacy/partial irhello lines before cleanly inserting both lines
+    local cleaned
+    cleaned="$(mktemp "/etc/pam.d/.${t}.clean.XXXXXX")"
+    grep -vE 'pam_irhello\.so|# irhello-managed' "$etc_file" > "$cleaned" || true
+
     local tmp
     tmp="$(mktemp "/etc/pam.d/.${t}.irhello.XXXXXX")"
     awk -v fl="$PAM_FAILLOCK_LINE" -v line="$PAM_LINE" '
@@ -168,17 +197,17 @@ enable_one() {
             next
         }
         { print $0 }
-    ' "$etc_file" > "$tmp"
+    ' "$cleaned" > "$tmp"
 
-    # If file lacked #%PAM-1.0, prepend both lines at the very top
-    if ! head -n 1 "$etc_file" | grep -q '^#%PAM-1\.0'; then
+    if ! head -n 1 "$cleaned" | grep -q '^#%PAM-1\.0'; then
         {
             echo "$PAM_FAILLOCK_LINE"
             echo "$PAM_LINE"
-            cat "$etc_file"
+            cat "$cleaned"
         } > "$tmp"
     fi
 
+    rm -f "$cleaned"
     chown root:root "$tmp"
     chmod 644 "$tmp"
     mv "$tmp" "$etc_file"
@@ -190,7 +219,7 @@ disable_one() {
     local etc_file="/etc/pam.d/$t"
     local usr_file="/usr/lib/pam.d/$t"
 
-    if [[ ! -f "$etc_file" ]] || ! grep -qE 'pam_irhello\.so|# irhello-managed' "$etc_file"; then
+    if [[ ! -f "$etc_file" ]] || ! has_any_irhello_entry "$t"; then
         echo "  [=] $t: already disabled"
         return 0
     fi
@@ -204,7 +233,6 @@ disable_one() {
     chmod 644 "$tmp"
     mv "$tmp" "$etc_file"
 
-    # If /etc/pam.d/$t now matches vendor /usr/lib/pam.d/$t cleanly, remove the override
     if [[ -f "$usr_file" ]] && cmp -s "$etc_file" "$usr_file"; then
         rm -f "$etc_file"
         echo "  [-] $t: DISABLED (restored clean vendor default $usr_file)"
@@ -216,17 +244,73 @@ disable_one() {
 expand_targets() {
     local arg="$1"
     case "$arg" in
-        recommended) echo "sudo kde polkit-1" ;;
+        recommended) echo "sudo kde" ;;
         all)         echo "${TARGETS[*]}" ;;
         *)
             if is_valid_target "$arg"; then
                 echo "$arg"
             else
                 echo "Error: unknown target '$arg'. Valid: sudo, kde, polkit-1, plasmalogin, recommended, all" >&2
-                exit 1
+                return 1
             fi
             ;;
     esac
+}
+
+cmd_sync() {
+    require_root
+    local en_csv="none"
+    local dis_csv="none"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --enable)  en_csv="$2"; shift 2 ;;
+            --disable) dis_csv="$2"; shift 2 ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    if [[ "$en_csv" != "none" && -n "$en_csv" ]]; then
+        preflight_enable
+        IFS=',' read -r -a en_arr <<< "$en_csv"
+        for t in "${en_arr[@]}"; do
+            [[ -z "$t" ]] && continue
+            is_valid_target "$t" || { echo "Invalid target: $t" >&2; exit 1; }
+            enable_one "$t"
+        done
+    fi
+
+    if [[ "$dis_csv" != "none" && -n "$dis_csv" ]]; then
+        IFS=',' read -r -a dis_arr <<< "$dis_csv"
+        for t in "${dis_arr[@]}"; do
+            [[ -z "$t" ]] && continue
+            is_valid_target "$t" || { echo "Invalid target: $t" >&2; exit 1; }
+            disable_one "$t"
+        done
+    fi
+}
+
+cmd_guided_setup() {
+    require_root
+    local target_user=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --user) target_user="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if ! is_valid_username "$target_user"; then
+        echo "Error: invalid username" >&2
+        exit 1
+    fi
+
+    preflight_enable
+    local bin
+    bin="$(find_irhello_bin)"
+    "$bin" security-check --user "$target_user"
+    "$bin" enroll --user "$target_user" --label primary
+    "$bin" test --user "$target_user"
+    enable_one sudo
+    enable_one kde
 }
 
 cmd_wizard() {
@@ -238,6 +322,10 @@ cmd_wizard() {
             *) shift ;;
         esac
     done
+    if ! is_valid_username "$target_user"; then
+        echo "Error: invalid username" >&2
+        exit 1
+    fi
 
     echo "============================================================"
     echo "  IR Hello — Guided High-Security PAM Setup Wizard"
@@ -249,9 +337,7 @@ cmd_wizard() {
     preflight_enable
     local bin
     bin="$(find_irhello_bin)"
-    "$bin" pin-camera || true
     if ! "$bin" security-check --user "$target_user"; then
-        echo ""
         echo "Security check reported an issue above. Fix it before enabling PAM." >&2
         exit 1
     fi
@@ -259,11 +345,9 @@ cmd_wizard() {
     echo ""
     echo "[Step 2/4] Checking enrolled HMAC-signed IR face model..."
     if [[ ! -f "/etc/irhello/users/${target_user}.faces" ]]; then
-        echo "No system face model enrolled yet for '$target_user'."
         read -r -p "Look at your laptop's IR camera and press Enter to enroll now..." _
         "$bin" enroll --user "$target_user" --label primary
     else
-        echo "Existing enrolled models for '$target_user':"
         "$bin" list --user "$target_user"
         read -r -p "Add another angle/lighting model now? [y/N]: " add_more
         if [[ "${add_more,,}" == "y" ]]; then
@@ -276,32 +360,27 @@ cmd_wizard() {
     echo "[Step 3/4] Mandatory live verification test before editing PAM..."
     read -r -p "Look at the IR camera and press Enter to run live verification test..." _
     if ! "$bin" test --user "$target_user"; then
-        echo ""
         echo "Live verification did not match. PAM was NOT modified." >&2
-        echo "Tip: check lighting, re-enroll with 'sudo irhello enroll --user $target_user', or launch 'irhello-ui'." >&2
         exit 1
     fi
 
     echo ""
     echo "[Step 4/4] Choose which system prompts should use IR Hello:"
-    echo "  (Tip: Keep this terminal open while testing! You can always revert with 'sudo irhello-pam disable all')"
-    echo ""
-
     for t in "${TARGETS[@]}"; do
-        local def="Y/n"
-        [[ "$t" == "plasmalogin" ]] && def="y/N"
+        local def="y/N"
+        [[ "$t" == "sudo" || "$t" == "kde" ]] && def="Y/n"
         local cur="disabled"
         is_enabled "$t" && cur="currently ENABLED"
         read -r -p "  Enable $t — $(target_desc "$t") [$cur]? [$def]: " ans
         ans="${ans,,}"
-        if [[ "$t" == "plasmalogin" ]]; then
-            if [[ "$ans" == "y" || "$ans" == "yes" ]]; then
+        if [[ "$t" == "sudo" || "$t" == "kde" ]]; then
+            if [[ -z "$ans" || "$ans" == "y" || "$ans" == "yes" ]]; then
                 enable_one "$t"
             else
                 disable_one "$t"
             fi
         else
-            if [[ -z "$ans" || "$ans" == "y" || "$ans" == "yes" ]]; then
+            if [[ "$ans" == "y" || "$ans" == "yes" ]]; then
                 enable_one "$t"
             else
                 disable_one "$t"
@@ -311,13 +390,6 @@ cmd_wizard() {
 
     echo ""
     cmd_status
-    echo ""
-    echo "How to safely verify right now (in a SECOND terminal window):"
-    echo "  • sudo:        sudo -k && sudo whoami"
-    echo "  • polkit-1:    pkexec whoami"
-    echo "  • kde lock:    loginctl lock-session"
-    echo "  • audit log:   journalctl -t irhello -f"
-    echo "  • rollback:    sudo irhello-pam disable all"
 }
 
 main() {
@@ -338,7 +410,9 @@ main() {
             if [[ $# -lt 1 ]]; then usage; exit 1; fi
             preflight_enable
             for arg in "$@"; do
-                for t in $(expand_targets "$arg"); do
+                local expanded
+                expanded="$(expand_targets "$arg")" || exit 1
+                for t in $expanded; do
                     enable_one "$t"
                 done
             done
@@ -347,10 +421,18 @@ main() {
             require_root
             if [[ $# -lt 1 ]]; then usage; exit 1; fi
             for arg in "$@"; do
-                for t in $(expand_targets "$arg"); do
+                local expanded
+                expanded="$(expand_targets "$arg")" || exit 1
+                for t in $expanded; do
                     disable_one "$t"
                 done
             done
+            ;;
+        sync)
+            cmd_sync "$@"
+            ;;
+        guided-setup)
+            cmd_guided_setup "$@"
             ;;
         wizard)
             cmd_wizard "$@"

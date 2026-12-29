@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -126,10 +127,20 @@ bool FaceStore::load_user_checked(const std::string& username, bool strict_secur
             std::stringstream vs(parts[3]);
             std::string num;
             size_t idx = 0;
+            bool finite_ok = true;
+            double norm2 = 0.0;
             while (std::getline(vs, num, ',') && idx < f.embedding.size()) {
-                f.embedding[idx++] = std::stof(num);
+                float val = std::stof(num);
+                if (!std::isfinite(val)) {
+                    finite_ok = false;
+                    break;
+                }
+                f.embedding[idx++] = val;
+                norm2 += static_cast<double>(val) * val;
             }
-            if (idx == f.embedding.size()) {
+            if (finite_ok && idx == f.embedding.size() && norm2 > 1e-6) {
+                float inv = static_cast<float>(1.0 / std::sqrt(norm2));
+                for (float& v : f.embedding) v *= inv;
                 out.push_back(std::move(f));
             }
         } catch (...) {

@@ -26,6 +26,7 @@ DeviceAllow=char-video4linux rw
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
+PrivateIPC=yes
 PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX

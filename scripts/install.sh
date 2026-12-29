@@ -8,28 +8,30 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-if [[ ! -x "$ROOT_DIR/build/irhello-system" || ! -f "$ROOT_DIR/build/pam_irhello.so" ]]; then
+if [[ ! -x "$ROOT_DIR/build/irhello-system" || ! -x "$ROOT_DIR/build/irhellod-system" || ! -f "$ROOT_DIR/build/pam_irhello.so" ]]; then
     echo "Build artifacts missing. Run 'make' first." >&2
     exit 1
 fi
 
-# Sanity-check that system binary has NO user-writable home RPATH
-if readelf -d "$ROOT_DIR/build/irhello-system" | grep -q '/home/'; then
-    echo "SECURITY ERROR: build/irhello-system contains a /home/ RPATH!" >&2
-    exit 1
-fi
+# Whitelist RUNPATH across ALL installed ELF binaries (only empty or /usr/local/lib/irhello allowed)
+for elf in "$ROOT_DIR/build/irhello-system" "$ROOT_DIR/build/irhellod-system" "$ROOT_DIR/build/irhello-ui-system"; do
+    [[ -f "$elf" ]] || continue
+    rp="$(readelf -d "$elf" | sed -n 's/.*\(RUNPATH\|RPATH\).*\[\(.*\)\]/\2/p')"
+    if [[ -n "$rp" && "$rp" != "/usr/local/lib/irhello" ]]; then
+        echo "SECURITY ERROR: unexpected RUNPATH '$rp' in $elf!" >&2
+        exit 1
+    fi
+done
 
 echo "Installing hardened irhello & irhellod binaries -> /usr/local/bin/"
 install -o root -g root -Dm755 "$ROOT_DIR/build/irhello-system" /usr/local/bin/irhello
 install -o root -g root -Dm755 "$ROOT_DIR/build/irhellod-system" /usr/local/bin/irhellod
 
-echo "Installing systemd socket activation units -> /usr/lib/systemd/system/"
+echo "Installing systemd socket activation units & pacman hook..."
 install -o root -g root -Dm644 "$ROOT_DIR/systemd/irhellod.socket" /usr/lib/systemd/system/irhellod.socket
-sed 's|/usr/bin/irhellod|/usr/local/bin/irhellod|g' "$ROOT_DIR/systemd/irhellod.service" > /tmp/irhellod.service.inst
-install -o root -g root -Dm644 /tmp/irhellod.service.inst /usr/lib/systemd/system/irhellod.service
-rm -f /tmp/irhellod.service.inst
-systemctl daemon-reload
-systemctl enable --now irhellod.socket
+sed 's|/usr/bin/irhellod|/usr/local/bin/irhellod|g' "$ROOT_DIR/systemd/irhellod.service" | \
+    install -o root -g root -Dm644 /dev/stdin /usr/lib/systemd/system/irhellod.service
+install -o root -g root -Dm644 "$ROOT_DIR/systemd/irhello-restart.hook" /usr/share/libalpm/hooks/irhello-restart.hook
 
 echo "Installing safe PAM setup helper -> /usr/local/bin/irhello-pam"
 install -o root -g root -Dm755 "$ROOT_DIR/scripts/pam-setup.sh" /usr/local/bin/irhello-pam
@@ -65,32 +67,32 @@ install -o root -g root -dm755 /etc/irhello
 install -o root -g root -dm700 /etc/irhello/users
 
 if [[ ! -f /etc/irhello/config.ini ]]; then
-    echo "Installing default config -> /etc/irhello/config.ini"
     install -o root -g root -Dm644 "$ROOT_DIR/config.ini" /etc/irhello/config.ini
-else
-    echo "Keeping existing /etc/irhello/config.ini"
 fi
 
 if [[ ! -f /etc/irhello/hmac.key ]]; then
-    echo "Generating 256-bit HMAC key -> /etc/irhello/hmac.key (0600 root:root)"
     umask 077
     head -c 32 /dev/urandom > /etc/irhello/hmac.key
     chown root:root /etc/irhello/hmac.key
     chmod 600 /etc/irhello/hmac.key
 fi
 
-echo ""
-echo "Running system security audit..."
-/usr/local/bin/irhello security-check --user "${SUDO_USER:-$USER}" || true
+if grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini; then
+    /usr/local/bin/irhello pin-camera || true
+fi
+
+# Repair any legacy PAM entries lacking pam_faillock preauth
+for t in sudo kde polkit-1 plasmalogin; do
+    if [[ -f "/etc/pam.d/$t" ]] && grep -q 'pam_irhello\.so' "/etc/pam.d/$t"; then
+        if ! grep -q 'pam_faillock\.so.*# irhello-managed' "/etc/pam.d/$t"; then
+            /usr/local/bin/irhello-pam enable "$t" || true
+        fi
+    fi
+done
+
+systemctl daemon-reload
+systemctl enable --now irhellod.socket
+systemctl try-restart irhellod.service || true
 
 echo ""
-echo "Installation complete!"
-echo "Recommended next step (guided setup + safe PAM wiring):"
-echo "  sudo irhello-pam wizard"
-echo ""
-echo "Or configure targets individually:"
-echo "  sudo irhello enroll --user \${SUDO_USER:-$USER} --label primary"
-echo "  sudo irhello test --user \${SUDO_USER:-$USER}"
-echo "  sudo irhello-pam enable recommended   # enables sudo + kde lock screen + polkit-1"
-echo "  sudo irhello-pam status"
-echo "  journalctl -t irhello -f              # live auth audit log"
+echo "Installation complete! Open 'IR Hello' from your Application Launcher."

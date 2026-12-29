@@ -41,6 +41,8 @@ float iou(const FaceDetection& a, const FaceDetection& b) {
 
 float sample_bilinear(const std::vector<uint8_t>& img, uint32_t w, uint32_t h,
                       float x, float y) {
+    if (w == 0 || h == 0 || img.size() < static_cast<size_t>(w) * h) return 0.0f;
+    if (!std::isfinite(x) || !std::isfinite(y)) return 0.0f;
     if (x < 0.0f || y < 0.0f || x >= static_cast<float>(w - 1) ||
         y >= static_cast<float>(h - 1)) {
         int ix = std::clamp(static_cast<int>(std::lround(x)), 0, static_cast<int>(w) - 1);
@@ -204,8 +206,13 @@ std::vector<FaceDetection> FaceEngine::detect(const Frame& frame, float score_th
         "kps_8", "kps_16", "kps_32",
     };
 
-    auto outputs = impl_->det_session->Run(
-        Ort::RunOptions{nullptr}, kInNames, &in_val, 1, kOutNames, 12);
+    std::vector<Ort::Value> outputs;
+    try {
+        outputs = impl_->det_session->Run(
+            Ort::RunOptions{nullptr}, kInNames, &in_val, 1, kOutNames, 12);
+    } catch (const Ort::Exception&) {
+        return results;
+    }
 
     constexpr int kStrides[3] = {8, 16, 32};
     std::vector<FaceDetection> candidates;
@@ -309,8 +316,13 @@ std::optional<Embedding> FaceEngine::extract_embedding(
     const char* in_names[] = {impl_->rec_in_name.c_str()};
     const char* out_names[] = {impl_->rec_out_name.c_str()};
 
-    auto outputs = impl_->rec_session->Run(
-        Ort::RunOptions{nullptr}, in_names, &in_val, 1, out_names, 1);
+    std::vector<Ort::Value> outputs;
+    try {
+        outputs = impl_->rec_session->Run(
+            Ort::RunOptions{nullptr}, in_names, &in_val, 1, out_names, 1);
+    } catch (const Ort::Exception&) {
+        return std::nullopt;
+    }
 
     const float* feat = outputs[0].GetTensorData<float>();
     const size_t elem_count = outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();

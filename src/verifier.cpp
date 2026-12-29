@@ -51,7 +51,8 @@ VerifyOutcome run_ir_verification(
     bool strict_pam,
     const std::string& save_debug_prefix,
     FaceEngine* warm_engine,
-    const std::function<void()>& on_cover_closed) {
+    const std::function<void()>& on_cover_closed,
+    const std::function<bool()>& is_cancelled) {
     VerifyOutcome out;
 
     if (strict_pam && cfg.skip_ssh && IrCamera::is_ssh_session()) {
@@ -163,10 +164,17 @@ VerifyOutcome run_ir_verification(
     bool saved_debug = false;
 
     std::optional<Frame> last_dark;
+    int last_dark_frame_idx = -100;
     std::optional<std::vector<uint8_t>> prev_aligned;
     std::optional<Embedding> prev_emb;
 
     while (Clock::now() < deadline) {
+        if (is_cancelled && is_cancelled()) {
+            cam.close();
+            out.status = VerifyStatus::Skip;
+            out.detail = "client_disconnected";
+            return out;
+        }
         auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           deadline - Clock::now())
                           .count();
@@ -225,12 +233,17 @@ VerifyOutcome run_ir_verification(
         if (frame_is_dark_ambient(f, cfg)) {
             ++dark_frames;
             last_dark = std::move(f);
+            last_dark_frame_idx = frame_idx;
             continue;
         }
         if (!frame_is_usable(f, cfg)) continue;
 
-        Frame proc = (cfg.use_ambient_subtraction && last_dark.has_value())
-                         ? subtract_ir_ambient(f, *last_dark)
+        // Only accept a dark frame captured within the last 2 frames (strict adjacent IR pulse pair)
+        const Frame* fresh_dark =
+            (last_dark.has_value() && (frame_idx - last_dark_frame_idx) <= 2) ? &(*last_dark) : nullptr;
+
+        Frame proc = (cfg.use_ambient_subtraction && fresh_dark != nullptr)
+                         ? subtract_ir_ambient(f, *fresh_dark)
                          : f;
 
         auto faces = engine->detect(proc, static_cast<float>(cfg.detect_threshold));
@@ -249,7 +262,7 @@ VerifyOutcome run_ir_verification(
         if (!emb) continue;
 
         auto live = evaluate_liveness(
-            f, last_dark.has_value() ? &(*last_dark) : nullptr,
+            f, fresh_dark,
             faces, *best, aligned,
             prev_aligned.has_value() ? &(*prev_aligned) : nullptr, cfg);
 

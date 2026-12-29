@@ -73,7 +73,8 @@ bool IrCamera::open(const Config& cfg, std::string& err) {
     }
 
     if (cfg.verify_hardware) {
-        if (!verify_uvc_hardware_fd(fd_, cfg.pinned_usb_vid, cfg.pinned_usb_pid, err)) {
+        if (!verify_uvc_hardware_fd(fd_, cfg.pinned_usb_vid, cfg.pinned_usb_pid,
+                                    cfg.require_fixed_usb, err)) {
             close();
             return false;
         }
@@ -424,15 +425,23 @@ std::vector<uint8_t> normalize_ir_frame(const Frame& frame) {
 }
 
 bool save_pgm(const std::string& path, const Frame& frame, std::string& err) {
-    std::ofstream out(path, std::ios::binary);
-    if (!out.is_open()) {
-        err = "Failed to open " + path + " for writing";
+    ::unlink(path.c_str());
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        err = "Failed to securely create " + path + ": " + std::strerror(errno);
         return false;
     }
-    out << "P5\n" << frame.width << " " << frame.height << "\n255\n";
-    out.write(reinterpret_cast<const char*>(frame.gray.data()),
-              static_cast<std::streamsize>(frame.gray.size()));
-    return out.good();
+    std::string header = "P5\n" + std::to_string(frame.width) + " " +
+                         std::to_string(frame.height) + "\n255\n";
+    ssize_t w1 = ::write(fd, header.data(), header.size());
+    ssize_t w2 = ::write(fd, frame.gray.data(), frame.gray.size());
+    int rc = ::close(fd);
+    if (w1 != static_cast<ssize_t>(header.size()) ||
+        w2 != static_cast<ssize_t>(frame.gray.size()) || rc != 0) {
+        err = "Failed writing PGM data to " + path;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace irhello

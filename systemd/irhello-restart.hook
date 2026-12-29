@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = onnxruntime-cpu
+Target = openssl
+
+[Action]
+Description = Restarting irhellod after runtime library upgrade...
+When = PostTransaction
+Exec = /usr/bin/systemctl try-restart irhellod.service

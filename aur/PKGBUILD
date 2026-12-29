@@ -15,6 +15,7 @@ depends=(
     'pam'
     'openssl'
     'onnxruntime-cpu'
+    'systemd-libs'
     'v4l-utils'
     'bash'
 )

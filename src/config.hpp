@@ -13,8 +13,10 @@ struct Config {
     uint32_t height = 480;
     bool ir_only = true;
 
-    // Hardware identity pinning (always requires real uvcvideo driver; optional USB VID:PID pin)
+    // Hardware identity pinning (requires real uvcvideo + fixed built-in USB camera + optional VID:PID)
     bool verify_hardware = true;
+    bool require_fixed_usb = true;
+    bool allow_device_fallback = true;
     std::string pinned_usb_vid;
     std::string pinned_usb_pid;
 
@@ -45,7 +47,8 @@ struct Config {
     double min_face_size = 96.0;
     double min_eye_distance = 32.0;
     double min_sharpness = 18.0;
-    double min_temporal_mad = 0.4;
+    double min_temporal_mad = 1.2;
+    double min_eye_contrast = 10.0;
 
     // Recognition settings
     double detect_threshold = 0.65;
