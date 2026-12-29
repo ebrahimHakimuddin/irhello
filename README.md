@@ -37,13 +37,24 @@
 
 ---
 
-## Installation (Arch Linux / AUR)
+## Installation (Arch Linux — Manual `makepkg`)
+
+> **Note:** An AUR `PKGBUILD` + `.SRCINFO` is included in [`aur/`](aur/). Until it is published on the AUR, install it cleanly as a proper pacman-tracked package using `makepkg`:
 
 ```bash
-paru -S irhello
+git clone https://github.com/ebrahimHakimuddin/irhello.git
+cd irhello/aur
+makepkg -si
 ```
 
-## Build from Source
+`makepkg -si` automatically installs dependencies (`onnxruntime-cpu`, `v4l-utils`, Qt6/KF6), downloads and SHA-256-verifies both ONNX models (YuNet + ArcFace ResNet50 512-d), builds the hardened binaries and `pam_irhello.so`, installs the **IR Hello** KDE app + icons, and generates `/etc/irhello/hmac.key`.
+
+To uninstall cleanly later (automatically disables PAM hooks before removal):
+```bash
+sudo pacman -Rns irhello
+```
+
+### Build from Source (without `makepkg`)
 
 ```bash
 git clone https://github.com/ebrahimHakimuddin/irhello.git
