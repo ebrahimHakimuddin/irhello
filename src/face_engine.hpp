@@ -66,8 +66,11 @@ public:
     std::optional<Embedding> extract_embedding_bgr(const RgbFrame& frame,
                                                    const FaceDetection& face) const;
 
-    // Batched OCEC-S open-eye classification on full-res normalized IR eye crops (~0.7 ms CPU)
+    // Batched OCEC-S open-eye classification on per-crop normalized IR eye crops (~0.7 ms CPU)
     EyeOpenResult classify_eyes_ir(const Frame& proc, const FaceDetection& face) const;
+
+    // Batched OCEC-S open-eye classification on synchronized RGB BGR24 eye crops (~0.7 ms CPU)
+    EyeOpenResult classify_eyes_bgr(const RgbFrame& rgb, const FaceDetection& rgb_face) const;
 
     // MiniFASNet-V2 neural presentation-attack detection on 2.7x RGB face crop (~4.3 ms CPU)
     AntiSpoofResult classify_antispoof_rgb(const RgbFrame& rgb,

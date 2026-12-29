@@ -348,25 +348,6 @@ VerifyOutcome run_ir_verification(
             continue;
         }
 
-        // Batched OCEC-S open-eye check on full-res normalized IR eye patches (~0.7 ms)
-        if (cfg.require_open_eyes) {
-            auto eyes = engine->classify_eyes_ir(proc, *best);
-            live.eye_open_right = eyes.right_prob;
-            live.eye_open_left = eyes.left_prob;
-            out.last_eye_open = std::min(eyes.right_prob, eyes.left_prob);
-            if (!eyes.ok || eyes.right_prob < static_cast<float>(cfg.min_eye_open_prob) ||
-                eyes.left_prob < static_cast<float>(cfg.min_eye_open_prob)) {
-                ++liveness_rejects;
-                if (verbose) {
-                    std::cout << "  frame " << frame_idx << ": EYES REJECT (R=" << std::fixed
-                              << std::setprecision(2) << eyes.right_prob
-                              << ", L=" << eyes.left_prob
-                              << ", min=" << cfg.min_eye_open_prob << ")\n";
-                }
-                continue;
-            }
-        }
-
         double eff_match_thresh = cfg.match_threshold;
         double eff_min_delta = cfg.min_ir_pulse_delta;
         int eff_req_matches = cfg.required_matches;
@@ -491,6 +472,28 @@ VerifyOutcome run_ir_verification(
                 }
                 rgb_best_copy = *rgb_best;
                 have_usable_rgb = true;
+            }
+        }
+
+        // Batched OCEC-S open-eye check (~0.7 ms): prefer synchronized RGB (model's native
+        // training domain) when usable, falling back to per-crop normalized IR in IR-only/dark mode
+        if (cfg.require_open_eyes) {
+            auto eyes = have_usable_rgb ? engine->classify_eyes_bgr(rgb_frame, rgb_best_copy)
+                                        : engine->classify_eyes_ir(proc, *best);
+            live.eye_open_right = eyes.right_prob;
+            live.eye_open_left = eyes.left_prob;
+            out.last_eye_open = std::min(eyes.right_prob, eyes.left_prob);
+            if (!eyes.ok || eyes.right_prob < static_cast<float>(cfg.min_eye_open_prob) ||
+                eyes.left_prob < static_cast<float>(cfg.min_eye_open_prob)) {
+                ++liveness_rejects;
+                if (verbose) {
+                    std::cout << "  frame " << frame_idx << ": EYES REJECT ("
+                              << (have_usable_rgb ? "RGB " : "IR ")
+                              << "R=" << std::fixed << std::setprecision(2) << eyes.right_prob
+                              << ", L=" << eyes.left_prob
+                              << ", min=" << cfg.min_eye_open_prob << ")\n";
+                }
+                continue;
             }
         }
 

@@ -56,7 +56,7 @@ std::string fourcc_str(uint32_t f) {
 
 void print_usage() {
     std::cout
-        << "irhello - High-Security Dual-Sensor (IR+RGB) Face Authentication for Linux (v2.0.0)\n\n"
+        << "irhello - High-Security Dual-Sensor (IR+RGB) Face Authentication for Linux (v2.0.1)\n\n"
         << "Usage:\n"
         << "  irhello status [--user USER] [--config PATH]\n"
         << "  irhello security-check [--user USER] [--config PATH]\n"

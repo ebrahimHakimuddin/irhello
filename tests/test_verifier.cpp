@@ -188,6 +188,10 @@ EyeOpenResult FaceEngine::classify_eyes_ir(const Frame&, const FaceDetection&) c
     if (current() == 'e') return {0.10f, 0.12f, true};
     return {0.95f, 0.96f, true};
 }
+EyeOpenResult FaceEngine::classify_eyes_bgr(const RgbFrame&, const FaceDetection&) const {
+    if (current() == 'e') return {0.10f, 0.12f, true};
+    return {0.95f, 0.96f, true};
+}
 AntiSpoofResult FaceEngine::classify_antispoof_rgb(const RgbFrame&, const FaceDetection&) const {
     if (current() == 's') return {0.08f, 0.85f, 0.07f, true};
     return {0.96f, 0.02f, 0.02f, true};

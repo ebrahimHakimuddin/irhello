@@ -521,12 +521,83 @@ EyeOpenResult FaceEngine::classify_eyes_ir(const Frame& proc, const FaceDetectio
     const float ew = 0.56f * iod;
     const float eh = ew * (static_cast<float>(kEyeH) / static_cast<float>(kEyeW));
 
-    std::vector<uint8_t> norm = normalize_ir_frame(proc);
+    const size_t plane = static_cast<size_t>(kEyeH) * kEyeW;
+    const size_t one_img = 3 * plane;
+    std::vector<float> batch(2 * one_img, 0.0f);
+    std::vector<float> raw_crop(plane, 0.0f);
+
+    // Pack [0] = right eye (lm[0]), [1] = left eye (lm[1]) as [2, 3, 24, 40] float32 in [0, 1].
+    // Per-crop normalize from raw unclipped IR so whole-frame p95 clipping or a side-mounted
+    // IR flood LED does not asymmetrically wash out one eye.
+    for (int e = 0; e < 2; ++e) {
+        const float cx = lm[e].x;
+        const float cy = lm[e].y;
+        float lo = 255.0f, hi = 0.0f;
+        for (int y = 0; y < kEyeH; ++y) {
+            const float ly = ((static_cast<float>(y) + 0.5f) / kEyeH - 0.5f) * eh;
+            for (int x = 0; x < kEyeW; ++x) {
+                const float lx = ((static_cast<float>(x) + 0.5f) / kEyeW - 0.5f) * ew;
+                const float sx = cx + lx * cos_t - ly * sin_t;
+                const float sy = cy + lx * sin_t + ly * cos_t;
+                const float v = sample_bilinear(proc.gray, proc.width, proc.height, sx, sy);
+                raw_crop[static_cast<size_t>(y) * kEyeW + x] = v;
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+        const float span = std::max(hi - lo, 24.0f);
+        const size_t base = static_cast<size_t>(e) * one_img;
+        for (size_t idx = 0; idx < plane; ++idx) {
+            const float val = std::clamp((raw_crop[idx] - lo) / span, 0.0f, 1.0f);
+            batch[base + idx] = val;
+            batch[base + plane + idx] = val;
+            batch[base + 2 * plane + idx] = val;
+        }
+    }
+
+    const std::array<int64_t, 4> in_shape = {2, 3, kEyeH, kEyeW};
+    Ort::Value in_val = Ort::Value::CreateTensor<float>(
+        impl_->mem_info, batch.data(), batch.size(), in_shape.data(), in_shape.size());
+
+    const char* in_names[] = {impl_->eye_in_name.c_str()};
+    const char* out_names[] = {impl_->eye_out_name.c_str()};
+    try {
+        auto outputs = impl_->eye_session->Run(Ort::RunOptions{nullptr},
+                                               in_names, &in_val, 1, out_names, 1);
+        const float* probs = outputs[0].GetTensorData<float>();
+        const size_t n = outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+        if (n >= 2 && std::isfinite(probs[0]) && std::isfinite(probs[1])) {
+            out.right_prob = std::clamp(probs[0], 0.0f, 1.0f);
+            out.left_prob = std::clamp(probs[1], 0.0f, 1.0f);
+            out.ok = true;
+        }
+    } catch (const Ort::Exception&) {
+        return out;
+    }
+    return out;
+}
+
+EyeOpenResult FaceEngine::classify_eyes_bgr(const RgbFrame& rgb,
+                                            const FaceDetection& rgb_face) const {
+    EyeOpenResult out;
+    if (!impl_->eye_session || rgb.bgr.empty() || rgb.width < 2 || rgb.height < 2) return out;
+
+    const auto& lm = rgb_face.landmarks;
+    const float dx = lm[1].x - lm[0].x;
+    const float dy = lm[1].y - lm[0].y;
+    const float iod = std::hypot(dx, dy);
+    if (!std::isfinite(iod) || iod < 16.0f) return out;
+
+    const float cos_t = dx / iod;
+    const float sin_t = dy / iod;
+    const float ew = 0.56f * iod;
+    const float eh = ew * (static_cast<float>(kEyeH) / static_cast<float>(kEyeW));
+
     const size_t plane = static_cast<size_t>(kEyeH) * kEyeW;
     const size_t one_img = 3 * plane;
     std::vector<float> batch(2 * one_img, 0.0f);
 
-    // Pack [0] = right eye (lm[0]), [1] = left eye (lm[1]) as [2, 3, 24, 40] float32 in [0, 1]
+    // Pack [0] = right eye (lm[0]), [1] = left eye (lm[1]) as [2, 3, 24, 40] BGR float32 in [0, 1]
     for (int e = 0; e < 2; ++e) {
         const float cx = lm[e].x;
         const float cy = lm[e].y;
@@ -537,11 +608,12 @@ EyeOpenResult FaceEngine::classify_eyes_ir(const Frame& proc, const FaceDetectio
                 const float lx = ((static_cast<float>(x) + 0.5f) / kEyeW - 0.5f) * ew;
                 const float sx = cx + lx * cos_t - ly * sin_t;
                 const float sy = cy + lx * sin_t + ly * cos_t;
-                const float val = sample_bilinear(norm, proc.width, proc.height, sx, sy) / 255.0f;
+                float pix[3];
+                sample_bilinear_bgr(rgb.bgr, rgb.width, rgb.height, sx, sy, pix);
                 const size_t idx = static_cast<size_t>(y) * kEyeW + x;
-                batch[base + idx] = val;
-                batch[base + plane + idx] = val;
-                batch[base + 2 * plane + idx] = val;
+                batch[base + idx] = pix[0] / 255.0f;
+                batch[base + plane + idx] = pix[1] / 255.0f;
+                batch[base + 2 * plane + idx] = pix[2] / 255.0f;
             }
         }
     }

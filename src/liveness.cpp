@@ -267,9 +267,13 @@ LivenessReport evaluate_liveness(
     {
         constexpr int S = 112;
         size_t clipped = 0, total = 0;
+        // Measure specular saturation on the RAW unstretched IR crop — normalize_ir_frame()
+        // stretches [p05..p95] to [0..255], which legitimately clamps a bright face in a dark
+        // room to 255 even when the physical IR sensor is nowhere near clipping.
+        const auto& spec_src = (raw_aligned_112.size() == S * S) ? raw_aligned_112 : aligned_112;
         for (int y = 20; y < S - 20; ++y) {
             for (int x = 20; x < S - 20; ++x) {
-                if (aligned_112[static_cast<size_t>(y) * S + x] >= 252) ++clipped;
+                if (spec_src[static_cast<size_t>(y) * S + x] >= 252) ++clipped;
                 ++total;
             }
         }

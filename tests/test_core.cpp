@@ -269,6 +269,17 @@ static void test_liveness() {
     check(eval(&dark, other, &r0).passed, "moving subject passes");
     check(!eval(&dark, {}, &r0).passed, "missing raw crop is refused");
 
+    // Specular saturation check must inspect raw_aligned_112 (not p95-stretched aligned_112)
+    {
+        std::vector<uint8_t> stretched_clipped(112 * 112, 255);
+        auto rep_ok = evaluate_liveness(lit, &dark, {face}, face, stretched_clipped, r0, nullptr, cfg);
+        check(rep_ok.passed, "p95-clipped stretched crop passes when raw IR is unsaturated: " + rep_ok.reject_reason);
+        std::vector<uint8_t> raw_saturated(112 * 112, 254);
+        auto rep_sat = evaluate_liveness(lit, &dark, {face}, face, r0, raw_saturated, nullptr, cfg);
+        check(!rep_sat.passed && rep_sat.reject_reason.find("specular") != std::string::npos,
+              "genuinely saturated raw IR crop is refused");
+    }
+
     // RGB lighting anti-downgrade classification
     Frame lit_ambient; lit_ambient.stats.mean = 15.0;
     Frame dark_ambient; dark_ambient.stats.mean = 2.0;
