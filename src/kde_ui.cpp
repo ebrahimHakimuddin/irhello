@@ -31,7 +31,10 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include <poll.h>
 #include <pwd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -107,6 +110,85 @@ std::string find_installed_tool(const std::string& name) {
     if (fs::exists("/usr/bin/" + name)) return "/usr/bin/" + name;
     if (fs::exists("/usr/local/bin/" + name)) return "/usr/local/bin/" + name;
     return "";
+}
+
+struct DaemonFaceMeta {
+    int id = 0;
+    std::string created_at;
+    std::string label;
+};
+
+int connect_daemon_sock() {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, "/run/irhello/auth.sock", sizeof(addr.sun_path) - 1);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool read_sock_line(int fd, std::string& out, int timeout_ms) {
+    out.clear();
+    pollfd pfd{fd, POLLIN, 0};
+    char ch = 0;
+    while (out.size() < 256) {
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr <= 0) return false;
+        ssize_t n = ::recv(fd, &ch, 1, 0);
+        if (n <= 0) return !out.empty();
+        if (ch == '\n') return true;
+        if (ch != '\r') out.push_back(ch);
+    }
+    return true;
+}
+
+bool query_daemon_models(const std::string& user, std::vector<DaemonFaceMeta>& out) {
+    out.clear();
+    int fd = connect_daemon_sock();
+    if (fd < 0) return false;
+    std::string req = "LIST " + user + "\n";
+    if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
+        ::close(fd);
+        return false;
+    }
+    std::string line;
+    while (read_sock_line(fd, line, 2000)) {
+        if (line == "END") break;
+        if (line.rfind("MODEL ", 0) == 0) {
+            std::stringstream ss(line.substr(6));
+            std::string p1, p2, p3;
+            if (std::getline(ss, p1, '|') && std::getline(ss, p2, '|') && std::getline(ss, p3)) {
+                try {
+                    out.push_back({std::stoi(p1), p2, p3});
+                } catch (...) {}
+            }
+        }
+    }
+    ::close(fd);
+    return true;
+}
+
+std::string verify_via_daemon(const std::string& user) {
+    int fd = connect_daemon_sock();
+    if (fd < 0) return "NO_DAEMON";
+    std::string req = "VERIFY " + user + "\n";
+    if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
+        ::close(fd);
+        return "ERR";
+    }
+    std::string line;
+    std::string result = "NO_MATCH";
+    while (read_sock_line(fd, line, 6000)) {
+        if (line == "SCANNING") continue;
+        result = line;
+        break;
+    }
+    ::close(fd);
+    return result;
 }
 
 }  // namespace
@@ -764,10 +846,10 @@ void MainWindow::buildUi() {
     pam_hint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     sys_lay->addWidget(pam_hint);
 
-    auto* copy_btn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")),
-                                     QStringLiteral("Copy Terminal Wizard Command (Optional)"), sys_tab);
-    connect(copy_btn, &QPushButton::clicked, this, &MainWindow::onCopyInstallCmd);
-    sys_lay->addWidget(copy_btn);
+    auto* audit_btn = new QPushButton(QIcon::fromTheme(QStringLiteral("security-high")),
+                                      QStringLiteral("Run Security & Hardware Audit"), sys_tab);
+    connect(audit_btn, &QPushButton::clicked, this, &MainWindow::onRunSecurityAudit);
+    sys_lay->addWidget(audit_btn);
     sys_lay->addStretch();
 
     tabs->addTab(sys_tab, QIcon::fromTheme(QStringLiteral("security-high")),
@@ -871,6 +953,11 @@ void MainWindow::onEnrollClicked() {
                    KMessageWidget::Warning);
         return;
     }
+    // When installed system-wide, enroll directly into the real root PAM store!
+    if (!find_installed_tool("irhello").empty() && fs::exists("/run/irhello/auth.sock")) {
+        onEnrollSystemPam();
+        return;
+    }
     if (!worker_) startCamera();
     if (!worker_) return;
 
@@ -904,6 +991,35 @@ void MainWindow::onTestUnlockClicked() {
                    KMessageWidget::Warning);
         return;
     }
+    // When irhellod is active, test the REAL production PAM auth path directly!
+    if (fs::exists("/run/irhello/auth.sock") && system_model_count_ > 0) {
+        const bool was_running = (worker_ != nullptr);
+        stopCamera();
+        showBanner(QStringLiteral("Verifying live IR face via irhellod..."),
+                   KMessageWidget::Information);
+        QApplication::processEvents();
+
+        std::string res = verify_via_daemon(username_);
+        if (was_running) startCamera();
+        refreshSystemStatus();
+
+        if (res == "OK") {
+            showBanner(QStringLiteral("Verified via irhellod! Real PAM face unlock is working."),
+                       KMessageWidget::Positive);
+        } else if (res == "COVER_CLOSED") {
+            showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                       KMessageWidget::Warning);
+        } else if (res.rfind("LOCKED", 0) == 0) {
+            showBanner(QStringLiteral("Biometric auth temporarily locked after failed attempts — enter password."),
+                       KMessageWidget::Warning);
+        } else {
+            showBanner(QStringLiteral("Face did not match (%1). Try enrolling another angle or adjusting lighting.")
+                           .arg(QString::fromStdString(res)),
+                       KMessageWidget::Warning);
+        }
+        return;
+    }
+
     if (enrolled_.empty()) {
         showBanner(QStringLiteral("Enroll at least one face model before testing unlock."),
                    KMessageWidget::Warning);
@@ -921,15 +1037,31 @@ void MainWindow::reloadEnrolledList() {
     enrolled_ = store.load_user(username_);
 
     faces_list_->clear();
-    for (const auto& f : enrolled_) {
-        auto* item = new QListWidgetItem(
-            QIcon::fromTheme(QStringLiteral("face-smile")),
-            QStringLiteral("#%1  %2  (%3)")
-                .arg(f.id)
-                .arg(QString::fromStdString(f.label))
-                .arg(QString::fromStdString(f.created_at)),
-            faces_list_);
-        item->setData(Qt::UserRole, f.id);
+    std::vector<DaemonFaceMeta> sys_models;
+    if (query_daemon_models(username_, sys_models)) {
+        system_model_count_ = static_cast<int>(sys_models.size());
+        for (const auto& f : sys_models) {
+            auto* item = new QListWidgetItem(
+                QIcon::fromTheme(QStringLiteral("security-high")),
+                QStringLiteral("#%1  %2  (%3)  [System PAM]")
+                    .arg(f.id)
+                    .arg(QString::fromStdString(f.label))
+                    .arg(QString::fromStdString(f.created_at)),
+                faces_list_);
+            item->setData(Qt::UserRole, f.id);
+        }
+    } else {
+        system_model_count_ = 0;
+        for (const auto& f : enrolled_) {
+            auto* item = new QListWidgetItem(
+                QIcon::fromTheme(QStringLiteral("face-smile")),
+                QStringLiteral("#%1  %2  (%3)")
+                    .arg(f.id)
+                    .arg(QString::fromStdString(f.label))
+                    .arg(QString::fromStdString(f.created_at)),
+                faces_list_);
+            item->setData(Qt::UserRole, f.id);
+        }
     }
 
     if (worker_) worker_->update_enrolled(enrolled_);
@@ -939,6 +1071,26 @@ void MainWindow::onRemoveSelected() {
     auto* item = faces_list_->currentItem();
     if (!item) return;
     int id = item->data(Qt::UserRole).toInt();
+
+    const std::string cli_tool = find_installed_tool("irhello");
+    if (!cli_tool.empty() && fs::exists("/run/irhello/auth.sock")) {
+        QProcess proc;
+        proc.start(QStringLiteral("pkexec"),
+                   {QString::fromStdString(cli_tool),
+                    QStringLiteral("remove"),
+                    QStringLiteral("--user"), QString::fromStdString(username_),
+                    QString::number(id)});
+        proc.waitForFinished(60000);
+        reloadEnrolledList();
+        refreshSystemStatus();
+        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+            showBanner(QStringLiteral("Removed system PAM face model #%1.").arg(id),
+                       KMessageWidget::Information);
+        } else {
+            showBanner(QStringLiteral("Removal cancelled or failed."), KMessageWidget::Warning);
+        }
+        return;
+    }
 
     irhello::FaceStore store(cfg_.resolve_store_dir(), cfg_.resolve_hmac_key_path());
     std::string err;
@@ -952,13 +1104,34 @@ void MainWindow::onRemoveSelected() {
 }
 
 void MainWindow::onClearAll() {
-    if (enrolled_.empty()) return;
+    const int count = faces_list_->count();
+    if (count == 0) return;
     auto ans = QMessageBox::question(
         this, QStringLiteral("Clear Enrolled Faces"),
         QStringLiteral("Remove all %1 enrolled face models for '%2'?")
-            .arg(enrolled_.size())
+            .arg(count)
             .arg(QString::fromStdString(username_)));
     if (ans != QMessageBox::Yes) return;
+
+    const std::string cli_tool = find_installed_tool("irhello");
+    if (!cli_tool.empty() && fs::exists("/run/irhello/auth.sock")) {
+        QProcess proc;
+        proc.start(QStringLiteral("pkexec"),
+                   {QString::fromStdString(cli_tool),
+                    QStringLiteral("remove"),
+                    QStringLiteral("--user"), QString::fromStdString(username_),
+                    QStringLiteral("all")});
+        proc.waitForFinished(60000);
+        reloadEnrolledList();
+        refreshSystemStatus();
+        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+            showBanner(QStringLiteral("Cleared all system PAM face models."),
+                       KMessageWidget::Information);
+        } else {
+            showBanner(QStringLiteral("Clear cancelled or failed."), KMessageWidget::Warning);
+        }
+        return;
+    }
 
     irhello::FaceStore store(cfg_.resolve_store_dir(), cfg_.resolve_hmac_key_path());
     std::string err;
@@ -991,26 +1164,10 @@ void MainWindow::onTuningChanged() {
 
 void MainWindow::onSaveConfig() {
     onTuningChanged();
-    std::string target = config_path_;
-    if (target.empty()) {
-        if (geteuid() == 0) {
-            target = "/etc/irhello/config.ini";
-        } else if (const char* home = std::getenv("HOME")) {
-            target = std::string(home) + "/.config/irhello/config.ini";
-        } else {
-            target = "./config.ini";
-        }
-    }
+    const bool sys_installed = !find_installed_tool("irhello").empty() &&
+                               fs::exists("/etc/irhello/config.ini");
 
-    std::error_code ec;
-    fs::create_directories(fs::path(target).parent_path(), ec);
-    std::ofstream out(target, std::ios::trunc);
-    if (!out.is_open()) {
-        showBanner(QStringLiteral("Failed to save config to %1").arg(QString::fromStdString(target)),
-                   KMessageWidget::Error);
-        return;
-    }
-
+    std::ostringstream out;
     out << "# irhello high-security configuration\n\n"
         << "[camera]\n"
         << "device_path = " << cfg_.device_path << "\n"
@@ -1029,7 +1186,10 @@ void MainWindow::onSaveConfig() {
         << "max_frame_mean = " << cfg_.max_frame_mean << "\n"
         << "min_frame_stdev = " << cfg_.min_frame_stdev << "\n"
         << "dark_frame_max_mean = " << cfg_.dark_frame_max_mean << "\n"
-        << "warmup_frames = " << cfg_.warmup_frames << "\n\n"
+        << "warmup_frames = " << cfg_.warmup_frames << "\n"
+        << "cover_closed_frames = " << cfg_.cover_closed_frames << "\n"
+        << "cover_closed_max_mean = " << cfg_.cover_closed_max_mean << "\n"
+        << "cover_closed_max_pixel = " << static_cast<int>(cfg_.cover_closed_max_pixel) << "\n\n"
         << "[liveness]\n"
         << "require_ir_pulse = " << (cfg_.require_ir_pulse ? "true" : "false") << "\n"
         << "use_ambient_subtraction = " << (cfg_.use_ambient_subtraction ? "true" : "false") << "\n"
@@ -1051,6 +1211,51 @@ void MainWindow::onSaveConfig() {
         << "check_lid_state = " << (cfg_.check_lid_state ? "true" : "false") << "\n"
         << "skip_ssh = " << (cfg_.skip_ssh ? "true" : "false") << "\n";
 
+    if (sys_installed && geteuid() != 0 && config_path_.empty()) {
+        std::string tmp = "/tmp/irhello_cfg_" + std::to_string(getpid()) + ".ini";
+        {
+            std::ofstream f(tmp, std::ios::trunc);
+            if (!f.is_open()) {
+                showBanner(QStringLiteral("Failed to write temporary config."), KMessageWidget::Error);
+                return;
+            }
+            f << out.str();
+        }
+        QProcess proc;
+        proc.start(QStringLiteral("pkexec"),
+                   {QStringLiteral("/usr/bin/install"), QStringLiteral("-o"), QStringLiteral("root"),
+                    QStringLiteral("-g"), QStringLiteral("root"), QStringLiteral("-m"),
+                    QStringLiteral("644"), QString::fromStdString(tmp),
+                    QStringLiteral("/etc/irhello/config.ini")});
+        proc.waitForFinished(60000);
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+            showBanner(QStringLiteral("Saved system PAM configuration to /etc/irhello/config.ini."),
+                       KMessageWidget::Positive);
+        } else {
+            showBanner(QStringLiteral("Saving system config was cancelled or failed."),
+                       KMessageWidget::Warning);
+        }
+        return;
+    }
+
+    std::string target = config_path_;
+    if (target.empty()) {
+        if (geteuid() == 0) target = "/etc/irhello/config.ini";
+        else if (const char* home = std::getenv("HOME"))
+            target = std::string(home) + "/.config/irhello/config.ini";
+        else target = "./config.ini";
+    }
+    std::error_code ec;
+    fs::create_directories(fs::path(target).parent_path(), ec);
+    std::ofstream f(target, std::ios::trunc);
+    if (!f.is_open()) {
+        showBanner(QStringLiteral("Failed to save config to %1").arg(QString::fromStdString(target)),
+                   KMessageWidget::Error);
+        return;
+    }
+    f << out.str();
     showBanner(QStringLiteral("Saved configuration to %1").arg(QString::fromStdString(target)),
                KMessageWidget::Positive);
 }
@@ -1089,7 +1294,8 @@ void MainWindow::refreshSystemStatus() {
                        .arg(models_ok ? QStringLiteral("YuNet + ArcFace R50 (512-d) VERIFIED")
                                       : QStringLiteral("VERIFICATION FAILED"))
                        .arg(QString::fromStdString(cfg_.resolve_store_dir()))
-                       .arg(enrolled_.size())
+                       .arg(system_model_count_ > 0 ? QStringLiteral("%1 PAM models").arg(system_model_count_)
+                                                    : QStringLiteral("%1 local").arg(enrolled_.size()))
                        .arg(lo.locked ? QStringLiteral("LOCKED (%1s left)").arg(lo.retry_after_sec)
                                       : QStringLiteral("Active / Unlocked"))
                        .arg(cfg_.max_failures)
@@ -1224,6 +1430,7 @@ void MainWindow::onEnrollSystemPam() {
     proc.waitForFinished(60000);
 
     if (was_running) startCamera();
+    reloadEnrolledList();
     refreshSystemStatus();
 
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
@@ -1287,6 +1494,7 @@ void MainWindow::onQuickGuidedSetup() {
     proc.waitForFinished(90000);
 
     if (was_running) startCamera();
+    reloadEnrolledList();
     refreshSystemStatus();
 
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
@@ -1304,6 +1512,40 @@ void MainWindow::onQuickGuidedSetup() {
     }
 }
 
+void MainWindow::onRunSecurityAudit() {
+    std::string cli_tool = find_installed_tool("irhello");
+    if (cli_tool.empty()) cli_tool = argv0_;
+    const bool was_running = (worker_ != nullptr);
+    stopCamera();
+
+    QProcess proc;
+    proc.start(QString::fromStdString(cli_tool),
+               {QStringLiteral("security-check"), QStringLiteral("--user"),
+                QString::fromStdString(username_)});
+    proc.waitForFinished(15000);
+    QString out = QString::fromUtf8(proc.readAllStandardOutput());
+    QString err = QString::fromUtf8(proc.readAllStandardError());
+
+    QProcess sec;
+    sec.start(QStringLiteral("systemd-analyze"),
+              {QStringLiteral("security"), QStringLiteral("irhellod.service")});
+    sec.waitForFinished(5000);
+    QStringList secLines = QString::fromUtf8(sec.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+    if (!secLines.isEmpty()) {
+        out += QStringLiteral("\nSystemd sandbox: ") + secLines.last().trimmed() + QStringLiteral("\n");
+    }
+
+    if (was_running) startCamera();
+
+    QMessageBox box(this);
+    box.setWindowTitle(QStringLiteral("IR Hello — Security & Hardware Audit"));
+    box.setIcon(proc.exitCode() == 0 ? QMessageBox::Information : QMessageBox::Warning);
+    box.setText(proc.exitCode() == 0 ? QStringLiteral("All security checks passed.")
+                                     : QStringLiteral("One or more security checks reported an issue."));
+    box.setDetailedText(out + (err.isEmpty() ? QString() : ("\n" + err)));
+    box.exec();
+}
+
 void MainWindow::onCopyInstallCmd() {
     QString cmd = QStringLiteral(
         "cd ~/Development/irhello && sudo ./scripts/install.sh && sudo irhello-pam wizard");
@@ -1318,37 +1560,6 @@ void MainWindow::showBanner(const QString& text, int type) {
     banner_->animatedShow();
 }
 
-QIcon load_app_icon(const std::string& argv0) {
-    QIcon themed = QIcon::fromTheme(QStringLiteral("irhello"));
-    if (!themed.isNull()) return themed;
-
-    std::vector<fs::path> candidates = {
-        "/usr/share/icons/hicolor/256x256/apps/irhello.png",
-        "/usr/local/share/icons/hicolor/256x256/apps/irhello.png",
-        "./assets/irhello.png",
-    };
-    if (!argv0.empty()) {
-        std::error_code ec;
-        fs::path exe = fs::weakly_canonical(argv0, ec);
-        if (!ec) {
-            candidates.insert(candidates.begin(), exe.parent_path().parent_path() / "assets" / "irhello.png");
-        }
-    }
-    for (const auto& p : candidates) {
-        if (fs::exists(p)) {
-            QIcon img(QString::fromStdString(p.string()));
-            if (!img.isNull()) return img;
-        }
-    }
-    return QIcon::fromTheme(QStringLiteral("preferences-desktop-user-password"));
-}
-
-std::string find_installed_tool(const std::string& name) {
-    if (fs::exists("/usr/bin/" + name)) return "/usr/bin/" + name;
-    if (fs::exists("/usr/local/bin/" + name)) return "/usr/local/bin/" + name;
-    return "";
-}
-
 }  // namespace irhello_ui
 
 int main(int argc, char** argv) {
@@ -1358,7 +1569,7 @@ int main(int argc, char** argv) {
     KAboutData about(
         QStringLiteral("irhello-ui"),
         QStringLiteral("IR Hello"),
-        QStringLiteral("1.0.0"),
+        QStringLiteral("1.2.0"),
         QStringLiteral("Native KDE IR Face Authentication for Linux"),
         KAboutLicense::MIT);
     KAboutData::setApplicationData(about);

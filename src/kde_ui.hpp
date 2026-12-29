@@ -134,6 +134,7 @@ private slots:
     void onDisableAllPam();
     void onEnrollSystemPam();
     void onQuickGuidedSetup();
+    void onRunSecurityAudit();
 
 private:
     void buildUi();
@@ -154,6 +155,7 @@ private:
     bool test_mode_active_ = false;
     int test_hits_ = 0;
     bool cover_closed_ = false;
+    int system_model_count_ = 0;
 
     // KDE & Qt widgets
     KTitleWidget* title_widget_ = nullptr;

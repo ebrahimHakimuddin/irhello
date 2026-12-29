@@ -134,6 +134,34 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
         return;
     }
 
+    if (line.rfind("LIST ", 0) == 0) {
+        std::string user = line.substr(5);
+        if (!is_valid_username(user)) {
+            write_all(cfd, "END\n");
+            return;
+        }
+        passwd* pw = getpwnam(user.c_str());
+        if (!pw || (cred.uid != 0 && cred.uid != pw->pw_uid)) {
+            write_all(cfd, "END\n");
+            return;
+        }
+        irhello::Config cfg;
+        std::string err;
+        if (irhello::Config::load_strict_pam(cfg, err)) {
+            irhello::FaceStore store(cfg.resolve_store_dir(), cfg.resolve_hmac_key_path());
+            std::vector<irhello::StoredFace> enrolled;
+            if (store.load_user_checked(user, true, enrolled, err)) {
+                for (const auto& f : enrolled) {
+                    // Metadata only — NEVER expose biometric embeddings over the socket
+                    write_all(cfd, "MODEL " + std::to_string(f.id) + "|" + f.created_at + "|" +
+                                       f.label + "\n");
+                }
+            }
+        }
+        write_all(cfd, "END\n");
+        return;
+    }
+
     if (line.rfind("VERIFY ", 0) != 0) {
         write_all(cfd, "SKIP\n");
         return;

@@ -8,27 +8,41 @@ post_install() {
         chmod 600 /etc/irhello/hmac.key
     fi
 
+    # Auto-pin built-in IR camera USB VID:PID if not pinned yet
+    if [ -x /usr/bin/irhello ] && [ -f /etc/irhello/config.ini ]; then
+        if grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*$' /etc/irhello/config.ini; then
+            /usr/bin/irhello pin-camera --config /etc/irhello/config.ini >/dev/null 2>&1 || true
+        fi
+    fi
+
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable --now irhellod.socket >/dev/null 2>&1 || true
     fi
 
     cat <<'EOF'
-==> irhello installed (irhellod.socket enabled for sudo, KDE lock screen & Polkit)!
-==> NOTE: This software is 100% AI-generated with NO guarantees on other hardware.
+==> irhello is ready! Open 'IR Hello' from your Application Launcher to enroll & enable face unlock.
+==> NOTE: 100% AI-generated software with NO guarantees on other hardware.
 ==>       Tested on: HP ZBook Power 16 G11 A (Quanta HP 5MP/IR Camera 0408:546a,
 ==>       Arch Linux, KDE Plasma 6 Wayland).
-==>
-==> Next steps:
-==>   1. Open 'IR Hello' (irhello-ui) -> System & PAM -> One-Click Guided Setup
-==>      (or in terminal: sudo irhello-pam wizard)
-==>   2. Always keep a working terminal open while testing PAM changes.
-==>      Emergency rollback: sudo irhello-pam disable all
 EOF
 }
 
 post_upgrade() {
     post_install
+
+    # Automatically refresh any already-enabled PAM targets to pick up latest hardening (e.g. pam_faillock preauth)
+    if [ -x /usr/bin/irhello-pam ]; then
+        for t in sudo kde polkit-1 plasmalogin; do
+            if [ -f "/etc/pam.d/$t" ] && grep -q 'pam_irhello\.so' "/etc/pam.d/$t"; then
+                if ! grep -q 'pam_faillock\.so.*# irhello-managed' "/etc/pam.d/$t"; then
+                    /usr/bin/irhello-pam disable "$t" >/dev/null 2>&1 || true
+                    /usr/bin/irhello-pam enable "$t" >/dev/null 2>&1 || true
+                fi
+            fi
+        done
+    fi
+
     if command -v systemctl >/dev/null 2>&1; then
         systemctl try-restart irhellod.service >/dev/null 2>&1 || true
     fi
