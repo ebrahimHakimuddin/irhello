@@ -20,6 +20,10 @@ PrivateTmp=yes
 ReadOnlyPaths=/etc/irhello /usr/share/irhello
 ReadWritePaths=/run/irhello
 
+# TPM 2.0 / host-sealed master key unsealed by PID 1 into non-swappable RAMFS;
+# irhellod never touches /dev/tpmrm0 directly.
+LoadCredentialEncrypted=master_key:/etc/irhello/master.key.cred
+
 # Strict kernel, capability & device isolation (V4L2 video devices only)
 DevicePolicy=closed
 DeviceAllow=char-video4linux rw

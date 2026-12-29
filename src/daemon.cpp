@@ -43,6 +43,7 @@ constexpr int kTotalReqTimeoutMs = 500;
 std::atomic<bool> g_stop{false};
 irhello::ConnectionLimiter g_connections;
 std::atomic<bool> g_verify_busy{false};
+bool g_has_tpm2 = false;
 std::mutex g_rate_mutex;
 std::unordered_map<uid_t, Clock::time_point> g_last_verify_by_uid;
 
@@ -154,6 +155,23 @@ void handle_client(int cfd, uid_t peer_uid, irhello::FaceEngine* warm_engine) {
 
     if (line == "PING") {
         write_all(cfd, "PONG\n");
+        return;
+    }
+
+    if (line == "STATUS") {
+        auto meta = irhello::read_master_key_meta();
+        std::string backend = meta.backend.empty() ? "unknown" : meta.backend;
+        irhello::Config cfg;
+        std::string err;
+        bool cfg_ok = irhello::Config::load_strict_pam(cfg, err);
+        write_all(cfd, "STORE_FORMAT=v4-aes256gcm\n");
+        write_all(cfd, "KEY_BACKEND=" + backend + "\n");
+        write_all(cfd, std::string("TPM2_AVAILABLE=") + (g_has_tpm2 ? "yes\n" : "no\n"));
+        write_all(cfd, std::string("RGB_ANTISPOOF=") +
+                           (cfg_ok && cfg.require_rgb_antispoof ? "yes\n" : "no\n"));
+        write_all(cfd, std::string("OPEN_EYES=") +
+                           (cfg_ok && cfg.require_open_eyes ? "yes\n" : "no\n"));
+        write_all(cfd, "END\n");
         return;
     }
 
@@ -343,6 +361,8 @@ int main(int argc, char** argv) {
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
     signal(SIGPIPE, SIG_IGN);
+
+    g_has_tpm2 = irhello::has_tpm2_hardware();
 
     irhello::Config init_cfg = irhello::Config::load();
     std::string err;

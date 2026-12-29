@@ -241,6 +241,44 @@ bool query_daemon_models(const std::string& user, std::vector<DaemonFaceMeta>& o
     return true;
 }
 
+struct DaemonStatusInfo {
+    bool reachable = false;
+    std::string store_format;
+    std::string key_backend;
+    std::string tpm2_available;
+    std::string rgb_antispoof;
+    std::string open_eyes;
+};
+
+DaemonStatusInfo query_daemon_status() {
+    DaemonStatusInfo info;
+    int fd = connect_daemon_sock();
+    if (fd < 0) return info;
+    const std::string req = "STATUS\n";
+    if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
+        ::close(fd);
+        return info;
+    }
+    std::string line;
+    while (read_sock_line(fd, line, 1500)) {
+        if (line == "END") {
+            info.reachable = true;
+            break;
+        }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        if (k == "STORE_FORMAT") info.store_format = v;
+        else if (k == "KEY_BACKEND") info.key_backend = v;
+        else if (k == "TPM2_AVAILABLE") info.tpm2_available = v;
+        else if (k == "RGB_ANTISPOOF") info.rgb_antispoof = v;
+        else if (k == "OPEN_EYES") info.open_eyes = v;
+    }
+    ::close(fd);
+    return info;
+}
+
 std::string verify_via_daemon(const std::string& user) {
     int fd = connect_daemon_sock();
     if (fd < 0) return "NO_DAEMON";
@@ -432,6 +470,15 @@ void CameraWorker::run() {
             auto live = irhello::evaluate_liveness(
                 f, fresh_dark, faces, best, aligned, raw_aligned,
                 prev_raw_aligned ? &*prev_raw_aligned : nullptr, local_cfg);
+            if (live.passed && local_cfg.require_open_eyes) {
+                auto eyes = engine.classify_eyes_ir(proc, best);
+                upd.eye_open_min = std::min(eyes.right_prob, eyes.left_prob);
+                if (!eyes.ok || eyes.right_prob < static_cast<float>(local_cfg.min_eye_open_prob) ||
+                    eyes.left_prob < static_cast<float>(local_cfg.min_eye_open_prob)) {
+                    live.passed = false;
+                    live.reject_reason = "eyes closed";
+                }
+            }
             upd.liveness_ok = live.passed;
             upd.ir_delta = live.ir_delta;
             upd.sharpness = live.sharpness;
@@ -790,8 +837,8 @@ void MainWindow::buildUi() {
 
     auto* match_row = new QHBoxLayout();
     match_slider_ = new QSlider(Qt::Horizontal, tune_tab);
-    match_slider_->setRange(50, 75);
-    match_slider_->setValue(std::max(50, static_cast<int>(std::lround(cfg_.match_threshold * 100))));
+    match_slider_->setRange(60, 85);
+    match_slider_->setValue(std::clamp(static_cast<int>(std::lround(cfg_.match_threshold * 100)), 60, 85));
     match_val_label_ = new QLabel(QString::number(cfg_.match_threshold, 'f', 2), tune_tab);
     match_val_label_->setMinimumWidth(36);
     match_row->addWidget(match_slider_);
@@ -1006,6 +1053,9 @@ void MainWindow::onFrameReady(const LiveFrameUpdate& update) {
                       .arg(update.ir_delta, 0, 'f', 1)
                       .arg(update.sharpness, 0, 'f', 0)
                       .arg(update.inference_ms);
+    if (update.eye_open_min >= 0.0f) {
+        tel += QStringLiteral(" · eye %1").arg(update.eye_open_min, 0, 'f', 2);
+    }
     if (update.has_face && update.has_enrolled) {
         tel += QStringLiteral(" · sim %1").arg(update.similarity, 0, 'f', 3);
     }
@@ -1326,28 +1376,50 @@ void MainWindow::refreshSystemStatus() {
             irhello::kYuNetSha256, sha_err) &&
         irhello::verify_file_sha256(
             (fs::path(models_dir) / irhello::kRecModelFile).string(),
-            irhello::kRecModelSha256, sha_err);
+            irhello::kRecModelSha256, sha_err) &&
+        irhello::verify_file_sha256(
+            (fs::path(models_dir) / irhello::kAntiSpoofModelFile).string(),
+            irhello::kAntiSpoofSha256, sha_err) &&
+        irhello::verify_file_sha256(
+            (fs::path(models_dir) / irhello::kEyeModelFile).string(),
+            irhello::kEyeSha256, sha_err);
     auto lo = irhello::check_lockout(username_, cfg_.max_failures, cfg_.lockout_seconds);
+    auto dstat = query_daemon_status();
 
     QString hw_pin = (!cfg_.pinned_usb_vid.empty() && !cfg_.pinned_usb_pid.empty())
-                         ? QStringLiteral("uvcvideo %1:%2")
+                         ? QStringLiteral("uvcvideo %1:%2%3")
                                .arg(QString::fromStdString(cfg_.pinned_usb_vid))
                                .arg(QString::fromStdString(cfg_.pinned_usb_pid))
+                               .arg(cfg_.rgb_device_path.empty() ? QStringLiteral(" (IR only)")
+                                                                 : QStringLiteral(" (Dual IR+RGB)"))
                          : QStringLiteral("uvcvideo (anti-loopback)");
+    QString key_info = dstat.reachable
+                           ? QStringLiteral("%1 (%2, TPM2=%3)")
+                                 .arg(QString::fromStdString(dstat.store_format))
+                                 .arg(QString::fromStdString(dstat.key_backend))
+                                 .arg(QString::fromStdString(dstat.tpm2_available))
+                           : QStringLiteral("v4-aes256gcm (daemon inactive)");
+    QString liveness_info =
+        (dstat.reachable && dstat.rgb_antispoof == "no") || (!dstat.reachable && !cfg_.require_rgb_antispoof)
+            ? QStringLiteral("Active IR Pulse + OCEC-S Open-Eye (IR-only mode)")
+            : QStringLiteral("Active IR Pulse + OCEC-S Open-Eye + MiniFASNet-V2 RGB");
     bool sock_ok = fs::exists("/run/irhello/auth.sock");
     QString html = QStringLiteral(
                        "<table cellspacing='4'>"
                        "<tr><td><b>User:</b></td><td>%1</td></tr>"
                        "<tr><td><b>Hardware Pin:</b></td><td><code>%2</code></td></tr>"
-                       "<tr><td><b>Active Liveness:</b></td><td>IR Pulse Delta + Ambient Sub + Sharpness + Anti-Replay</td></tr>"
-                       "<tr><td><b>Model SHA-256:</b></td><td>%3</td></tr>"
-                       "<tr><td><b>Face Store:</b></td><td><code>%4</code> (%5 local)</td></tr>"
-                       "<tr><td><b>Lockout:</b></td><td>%6 (max %7 fails / %8s)</td></tr>"
-                       "<tr><td><b>PAM &amp; Daemon:</b></td><td>%9 · %10</td></tr>"
+                       "<tr><td><b>Neural Liveness:</b></td><td>%3</td></tr>"
+                       "<tr><td><b>Key &amp; Store:</b></td><td><code>%4</code></td></tr>"
+                       "<tr><td><b>Model SHA-256:</b></td><td>%5</td></tr>"
+                       "<tr><td><b>Face Store:</b></td><td><code>%6</code> (%7)</td></tr>"
+                       "<tr><td><b>Lockout:</b></td><td>%8 (max %9 fails / %10s)</td></tr>"
+                       "<tr><td><b>PAM &amp; Daemon:</b></td><td>%11 · %12</td></tr>"
                        "</table>")
                        .arg(QString::fromStdString(username_))
                        .arg(hw_pin)
-                       .arg(models_ok ? QStringLiteral("YuNet + ArcFace R50 (512-d) VERIFIED")
+                       .arg(liveness_info)
+                       .arg(key_info)
+                       .arg(models_ok ? QStringLiteral("All 4 ONNX Models VERIFIED")
                                       : QStringLiteral("VERIFICATION FAILED"))
                        .arg(QString::fromStdString(cfg_.resolve_store_dir()))
                        .arg(system_model_count_ > 0 ? QStringLiteral("%1 PAM models").arg(system_model_count_)
@@ -1602,7 +1674,7 @@ int main(int argc, char** argv) {
     KAboutData about(
         QStringLiteral("irhello-ui"),
         QStringLiteral("IR Hello"),
-        QStringLiteral("1.4.1"),
+        QStringLiteral("2.0.0"),
         QStringLiteral("Native KDE IR Face Authentication for Linux"),
         KAboutLicense::MIT);
     KAboutData::setApplicationData(about);

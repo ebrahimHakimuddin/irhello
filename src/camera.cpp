@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 
 namespace fs = std::filesystem;
 
@@ -33,7 +34,243 @@ int xioctl(int fd, unsigned long req, void* arg) {
     return r;
 }
 
+int64_t buf_timestamp_us(const v4l2_buffer& buf) {
+    return static_cast<int64_t>(buf.timestamp.tv_sec) * 1000000LL +
+           static_cast<int64_t>(buf.timestamp.tv_usec);
+}
+
+inline uint8_t clamp_u8(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+// Decodes YUYV 4:2:2 -> BGR24 (fixed-point BT.601) and computes Y-channel luma stats in one pass
+void decode_yuyv_to_bgr(const uint8_t* src, size_t bytesused, uint32_t width, uint32_t height,
+                        std::vector<uint8_t>& out_bgr, FrameStats& out_stats) {
+    const size_t pixels = static_cast<size_t>(width) * height;
+    out_bgr.resize(pixels * 3);
+    std::vector<uint8_t> luma(pixels, 0);
+
+    const size_t max_pairs = std::min(pixels / 2, bytesused / 4);
+    for (size_t p = 0; p < max_pairs; ++p) {
+        const uint8_t y0 = src[4 * p + 0];
+        const uint8_t u = src[4 * p + 1];
+        const uint8_t y1 = src[4 * p + 2];
+        const uint8_t v = src[4 * p + 3];
+
+        luma[2 * p + 0] = y0;
+        luma[2 * p + 1] = y1;
+
+        const int d = static_cast<int>(u) - 128;
+        const int e = static_cast<int>(v) - 128;
+        const int c0 = static_cast<int>(y0) - 16;
+        const int c1 = static_cast<int>(y1) - 16;
+
+        const int r0 = (298 * c0 + 409 * e + 128) >> 8;
+        const int g0 = (298 * c0 - 100 * d - 208 * e + 128) >> 8;
+        const int b0 = (298 * c0 + 516 * d + 128) >> 8;
+
+        const int r1 = (298 * c1 + 409 * e + 128) >> 8;
+        const int g1 = (298 * c1 - 100 * d - 208 * e + 128) >> 8;
+        const int b1 = (298 * c1 + 516 * d + 128) >> 8;
+
+        const size_t o0 = (2 * p) * 3;
+        out_bgr[o0 + 0] = clamp_u8(b0);
+        out_bgr[o0 + 1] = clamp_u8(g0);
+        out_bgr[o0 + 2] = clamp_u8(r0);
+        out_bgr[o0 + 3] = clamp_u8(b1);
+        out_bgr[o0 + 4] = clamp_u8(g1);
+        out_bgr[o0 + 5] = clamp_u8(r1);
+    }
+
+    out_stats = compute_frame_stats(luma);
+}
+
 }  // namespace
+
+// ======================== V4l2Stream ========================
+
+V4l2Stream::~V4l2Stream() {
+    stop();
+}
+
+bool V4l2Stream::start(int fd, uint32_t num_buffers, std::string& err, bool* out_busy) {
+    if (out_busy) *out_busy = false;
+    if (fd < 0) {
+        err = "Camera not open";
+        return false;
+    }
+    if (streaming_) return true;
+    fd_ = fd;
+
+    v4l2_requestbuffers req{};
+    req.count = num_buffers;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(fd_, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
+        if (errno == EBUSY && out_busy) *out_busy = true;
+        err = "VIDIOC_REQBUFS failed: " + std::string(std::strerror(errno));
+        fd_ = -1;
+        return false;
+    }
+
+    buffers_.resize(req.count);
+    for (uint32_t i = 0; i < req.count; ++i) {
+        v4l2_buffer buf{};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (xioctl(fd_, VIDIOC_QUERYBUF, &buf) < 0) {
+            err = "VIDIOC_QUERYBUF failed: " + std::string(std::strerror(errno));
+            stop();
+            return false;
+        }
+        void* ptr = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, buf.m.offset);
+        if (ptr == MAP_FAILED) {
+            err = "mmap failed: " + std::string(std::strerror(errno));
+            stop();
+            return false;
+        }
+        buffers_[i] = {ptr, buf.length};
+    }
+
+    for (uint32_t i = 0; i < req.count; ++i) {
+        v4l2_buffer buf{};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (xioctl(fd_, VIDIOC_QBUF, &buf) < 0) {
+            err = "VIDIOC_QBUF failed: " + std::string(std::strerror(errno));
+            stop();
+            return false;
+        }
+    }
+
+    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (xioctl(fd_, VIDIOC_STREAMON, &type) < 0) {
+        if (errno == EBUSY && out_busy) *out_busy = true;
+        err = "VIDIOC_STREAMON failed: " + std::string(std::strerror(errno));
+        stop();
+        return false;
+    }
+
+    streaming_ = true;
+    return true;
+}
+
+void V4l2Stream::stop() {
+    if (fd_ >= 0 && streaming_) {
+        v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        xioctl(fd_, VIDIOC_STREAMOFF, &type);
+        streaming_ = false;
+    }
+    for (auto& b : buffers_) {
+        if (b.start && b.start != MAP_FAILED) {
+            munmap(b.start, b.length);
+        }
+    }
+    buffers_.clear();
+    if (fd_ >= 0) {
+        v4l2_requestbuffers req{};
+        req.count = 0;
+        req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        req.memory = V4L2_MEMORY_MMAP;
+        xioctl(fd_, VIDIOC_REQBUFS, &req);
+        fd_ = -1;
+    }
+}
+
+bool V4l2Stream::dequeue_one(int timeout_ms,
+                             const std::function<void(const uint8_t*, size_t, int64_t)>& fn,
+                             std::string& err) {
+    if (!streaming_ || fd_ < 0) {
+        err = "Camera is not streaming";
+        return false;
+    }
+
+    pollfd pfd{};
+    pfd.fd = fd_;
+    pfd.events = POLLIN;
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr == 0) {
+        err = "Timed out waiting for camera frame";
+        return false;
+    }
+    if (pr < 0) {
+        err = "poll() failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+
+    v4l2_buffer buf{};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(fd_, VIDIOC_DQBUF, &buf) < 0) {
+        err = "VIDIOC_DQBUF failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+
+    const uint8_t* src = static_cast<const uint8_t*>(buffers_[buf.index].start);
+    fn(src, buf.bytesused, buf_timestamp_us(buf));
+
+    if (xioctl(fd_, VIDIOC_QBUF, &buf) < 0) {
+        err = "VIDIOC_QBUF failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+bool V4l2Stream::dequeue_latest(int max_wait_ms,
+                                const std::function<void(const uint8_t*, size_t, int64_t)>& fn,
+                                std::string& err) {
+    if (!streaming_ || fd_ < 0) {
+        err = "Camera is not streaming";
+        return false;
+    }
+
+    // Drain any already-completed buffers non-blockingly so we process only the freshest frame
+    v4l2_buffer latest{};
+    bool have_latest = false;
+    while (true) {
+        v4l2_buffer buf{};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        if (xioctl(fd_, VIDIOC_DQBUF, &buf) < 0) {
+            if (errno == EAGAIN) break;
+            if (have_latest) xioctl(fd_, VIDIOC_QBUF, &latest);
+            err = "VIDIOC_DQBUF failed: " + std::string(std::strerror(errno));
+            return false;
+        }
+        if (have_latest) {
+            xioctl(fd_, VIDIOC_QBUF, &latest);
+        }
+        latest = buf;
+        have_latest = true;
+    }
+
+    if (have_latest) {
+        const uint8_t* src = static_cast<const uint8_t*>(buffers_[latest.index].start);
+        fn(src, latest.bytesused, buf_timestamp_us(latest));
+        if (xioctl(fd_, VIDIOC_QBUF, &latest) < 0) {
+            err = "VIDIOC_QBUF failed: " + std::string(std::strerror(errno));
+            return false;
+        }
+        return true;
+    }
+
+    return dequeue_one(max_wait_ms, fn, err);
+}
+
+void V4l2Stream::drain_pending() {
+    if (!streaming_ || fd_ < 0) return;
+    for (int i = 0; i < 8; ++i) {
+        v4l2_buffer buf{};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        if (xioctl(fd_, VIDIOC_DQBUF, &buf) < 0) break;
+        xioctl(fd_, VIDIOC_QBUF, &buf);
+    }
+}
+
+// ======================== IrCamera ========================
 
 IrCamera::~IrCamera() {
     close();
@@ -60,7 +297,7 @@ bool IrCamera::open(const Config& cfg, std::string& err) {
     close();
 
     dev_path_ = cfg.resolve_device_path();
-    fd_ = ::open(dev_path_.c_str(), O_RDWR | O_NONBLOCK);
+    fd_ = ::open(dev_path_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
         err = "Failed to open " + dev_path_ + ": " + std::strerror(errno);
         return false;
@@ -68,10 +305,13 @@ bool IrCamera::open(const Config& cfg, std::string& err) {
 
     if (cfg.verify_hardware) {
         if (!verify_uvc_hardware_fd(fd_, cfg.pinned_usb_vid, cfg.pinned_usb_pid,
-                                    cfg.require_fixed_usb, err)) {
+                                    cfg.require_fixed_usb, err, &hw_id_)) {
             close();
             return false;
         }
+    } else {
+        std::string hw_err;
+        inspect_uvc_hardware_fd(fd_, hw_id_, hw_err);
     }
 
     v4l2_capability cap{};
@@ -90,7 +330,6 @@ bool IrCamera::open(const Config& cfg, std::string& err) {
 
     card_name_ = reinterpret_cast<const char*>(cap.card);
 
-    // Check available formats; prefer GREY (8-bit IR) or Y16 (16-bit IR)
     uint32_t chosen_fmt = 0;
     v4l2_fmtdesc fmtdesc{};
     fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -136,10 +375,8 @@ bool IrCamera::open(const Config& cfg, std::string& err) {
         return false;
     }
 
-    // Apply UVC Extension Unit IR emitter control if configured
     if (cfg.ir_xu_enabled && !cfg.ir_xu_control.empty()) {
         std::string xu_err;
-        // Non-fatal if a different camera doesn't expose this XU; caller can inspect via probe
         xu_set_cur(cfg.ir_xu_unit, cfg.ir_xu_selector, cfg.ir_xu_control, xu_err);
     }
 
@@ -152,6 +389,7 @@ void IrCamera::close() {
         ::close(fd_);
         fd_ = -1;
     }
+    hw_id_ = UvcHardwareId{};
 }
 
 std::optional<bool> IrCamera::is_privacy_shutter_closed() const {
@@ -219,144 +457,146 @@ std::optional<XuControlInfo> IrCamera::xu_inspect(uint8_t unit, uint8_t selector
 }
 
 bool IrCamera::start_streaming(std::string& err) {
-    if (fd_ < 0) {
-        err = "Camera not open";
-        return false;
-    }
-    if (streaming_) return true;
-
-    v4l2_requestbuffers req{};
-    req.count = 4;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
-    if (xioctl(fd_, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
-        err = "VIDIOC_REQBUFS failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-
-    buffers_.resize(req.count);
-    for (uint32_t i = 0; i < req.count; ++i) {
-        v4l2_buffer buf{};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (xioctl(fd_, VIDIOC_QUERYBUF, &buf) < 0) {
-            err = "VIDIOC_QUERYBUF failed: " + std::string(std::strerror(errno));
-            stop_streaming();
-            return false;
-        }
-        void* ptr = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, buf.m.offset);
-        if (ptr == MAP_FAILED) {
-            err = "mmap failed: " + std::string(std::strerror(errno));
-            stop_streaming();
-            return false;
-        }
-        buffers_[i] = {ptr, buf.length};
-    }
-
-    for (uint32_t i = 0; i < req.count; ++i) {
-        v4l2_buffer buf{};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (xioctl(fd_, VIDIOC_QBUF, &buf) < 0) {
-            err = "VIDIOC_QBUF failed: " + std::string(std::strerror(errno));
-            stop_streaming();
-            return false;
-        }
-    }
-
-    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (xioctl(fd_, VIDIOC_STREAMON, &type) < 0) {
-        err = "VIDIOC_STREAMON failed: " + std::string(std::strerror(errno));
-        stop_streaming();
-        return false;
-    }
-
-    streaming_ = true;
-    return true;
+    return stream_.start(fd_, 4, err);
 }
 
 void IrCamera::stop_streaming() {
-    if (fd_ >= 0 && streaming_) {
-        v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        xioctl(fd_, VIDIOC_STREAMOFF, &type);
-        streaming_ = false;
-    }
-    for (auto& b : buffers_) {
-        if (b.start && b.start != MAP_FAILED) {
-            munmap(b.start, b.length);
-        }
-    }
-    buffers_.clear();
-    if (fd_ >= 0) {
-        v4l2_requestbuffers req{};
-        req.count = 0;
-        req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        req.memory = V4L2_MEMORY_MMAP;
-        xioctl(fd_, VIDIOC_REQBUFS, &req);
-    }
+    stream_.stop();
 }
 
 bool IrCamera::grab_frame(Frame& out, int timeout_ms, std::string& err) {
-    if (!streaming_) {
-        err = "Camera is not streaming";
+    return stream_.dequeue_one(
+        timeout_ms,
+        [&](const uint8_t* src, size_t bytesused, int64_t ts_us) {
+            const size_t pixels = static_cast<size_t>(width_) * height_;
+            out.width = width_;
+            out.height = height_;
+            out.timestamp_us = ts_us;
+            out.gray.resize(pixels);
+
+            if (pixfmt_ == V4L2_PIX_FMT_GREY) {
+                const size_t n = std::min(pixels, bytesused);
+                std::memcpy(out.gray.data(), src, n);
+                if (n < pixels) std::memset(out.gray.data() + n, 0, pixels - n);
+            } else if (pixfmt_ == V4L2_PIX_FMT_Y16) {
+                const uint16_t* src16 = reinterpret_cast<const uint16_t*>(src);
+                const size_t n = std::min(pixels, bytesused / 2);
+                for (size_t i = 0; i < n; ++i) {
+                    out.gray[i] = static_cast<uint8_t>(src16[i] >> 8);
+                }
+            } else {
+                const size_t n = std::min(pixels, bytesused / 2);
+                for (size_t i = 0; i < n; ++i) {
+                    out.gray[i] = src[2 * i];
+                }
+            }
+            out.stats = compute_frame_stats(out.gray);
+        },
+        err);
+}
+
+// ======================== RgbCamera ========================
+
+RgbCamera::~RgbCamera() {
+    close();
+}
+
+bool RgbCamera::open(const Config& cfg, const UvcHardwareId& ir_hw, std::string& err,
+                     bool* out_busy) {
+    close();
+    if (out_busy) *out_busy = false;
+
+    dev_path_ = cfg.resolve_rgb_device_path();
+    if (dev_path_.empty()) {
+        err = "No companion RGB camera device configured";
         return false;
     }
 
-    pollfd pfd{};
-    pfd.fd = fd_;
-    pfd.events = POLLIN;
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr == 0) {
-        err = "Timed out waiting for IR frame";
-        return false;
-    }
-    if (pr < 0) {
-        err = "poll() failed: " + std::string(std::strerror(errno));
+    fd_ = ::open(dev_path_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd_ < 0) {
+        if (errno == EBUSY && out_busy) *out_busy = true;
+        err = "Failed to open RGB camera " + dev_path_ + ": " + std::strerror(errno);
         return false;
     }
 
-    v4l2_buffer buf{};
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_MMAP;
-    if (xioctl(fd_, VIDIOC_DQBUF, &buf) < 0) {
-        err = "VIDIOC_DQBUF failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-
-    const uint8_t* src = static_cast<const uint8_t*>(buffers_[buf.index].start);
-    const size_t pixels = static_cast<size_t>(width_) * height_;
-    out.width = width_;
-    out.height = height_;
-    out.gray.resize(pixels);
-
-    if (pixfmt_ == V4L2_PIX_FMT_GREY) {
-        const size_t n = std::min(pixels, static_cast<size_t>(buf.bytesused));
-        std::memcpy(out.gray.data(), src, n);
-        if (n < pixels) std::memset(out.gray.data() + n, 0, pixels - n);
-    } else if (pixfmt_ == V4L2_PIX_FMT_Y16) {
-        const uint16_t* src16 = reinterpret_cast<const uint16_t*>(src);
-        const size_t n = std::min(pixels, static_cast<size_t>(buf.bytesused) / 2);
-        for (size_t i = 0; i < n; ++i) {
-            out.gray[i] = static_cast<uint8_t>(src16[i] >> 8);
+    if (cfg.verify_hardware) {
+        if (!verify_companion_uvc_fd(fd_, ir_hw, cfg.require_fixed_usb, err)) {
+            close();
+            return false;
         }
-    } else {
-        // YUYV fallback (if ir_only=false): take Y luma bytes
-        const size_t n = std::min(pixels, static_cast<size_t>(buf.bytesused) / 2);
-        for (size_t i = 0; i < n; ++i) {
-            out.gray[i] = src[2 * i];
-        }
     }
 
-    if (xioctl(fd_, VIDIOC_QBUF, &buf) < 0) {
-        err = "VIDIOC_QBUF failed: " + std::string(std::strerror(errno));
+    v4l2_capability cap{};
+    if (xioctl(fd_, VIDIOC_QUERYCAP, &cap) < 0) {
+        err = "VIDIOC_QUERYCAP failed on RGB " + dev_path_ + ": " + std::strerror(errno);
+        close();
+        return false;
+    }
+    uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+    if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) {
+        err = dev_path_ + " does not support V4L2 streaming capture";
+        close();
         return false;
     }
 
-    out.stats = compute_frame_stats(out.gray);
+    // Require uncompressed YUYV color format (explicitly refuses GREY/Y16 IR nodes)
+    v4l2_format fmt{};
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    fmt.fmt.pix.width = 640;
+    fmt.fmt.pix.height = 480;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.field = V4L2_FIELD_ANY;
+
+    if (xioctl(fd_, VIDIOC_S_FMT, &fmt) < 0) {
+        if (errno == EBUSY && out_busy) *out_busy = true;
+        err = "VIDIOC_S_FMT(YUYV) failed on RGB " + dev_path_ + ": " + std::strerror(errno);
+        close();
+        return false;
+    }
+    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
+        err = "Refusing non-YUYV pixel format on RGB camera " + dev_path_;
+        close();
+        return false;
+    }
+
+    width_ = fmt.fmt.pix.width;
+    height_ = fmt.fmt.pix.height;
     return true;
 }
+
+void RgbCamera::close() {
+    stop_streaming();
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+bool RgbCamera::start_streaming(std::string& err, bool* out_busy) {
+    return stream_.start(fd_, 3, err, out_busy);
+}
+
+void RgbCamera::stop_streaming() {
+    stream_.stop();
+}
+
+bool RgbCamera::grab_latest(RgbFrame& out, int max_wait_ms, std::string& err) {
+    return stream_.dequeue_latest(
+        max_wait_ms,
+        [&](const uint8_t* src, size_t bytesused, int64_t ts_us) {
+            out.width = width_;
+            out.height = height_;
+            out.timestamp_us = ts_us;
+            decode_yuyv_to_bgr(src, bytesused, width_, height_, out.bgr, out.luma_stats);
+        },
+        err);
+}
+
+void RgbCamera::drain() {
+    stream_.drain_pending();
+}
+
+// ======================== Stats & Helpers ========================
 
 FrameStats compute_frame_stats(const std::vector<uint8_t>& gray) {
     FrameStats s;
@@ -367,7 +607,6 @@ FrameStats compute_frame_stats(const std::vector<uint8_t>& gray) {
     double sum2 = 0.0;
     uint32_t count = 0;
 
-    // Sample every 4th pixel for speed (~76k samples on 640x480)
     for (size_t i = 0; i < gray.size(); i += 4) {
         uint8_t v = gray[i];
         hist[v]++;
@@ -401,7 +640,6 @@ FrameStats compute_frame_stats(const std::vector<uint8_t>& gray) {
 }
 
 std::vector<uint8_t> normalize_ir_frame(const Frame& frame) {
-    // Percentile contrast stretch tailored for low-contrast IR greyscale images.
     std::vector<uint8_t> out(frame.gray.size());
     const int lo = frame.stats.p05;
     const int hi = std::max<int>(frame.stats.p95, lo + 16);

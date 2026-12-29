@@ -8,13 +8,14 @@
 namespace irhello {
 
 struct Config {
-    // Camera settings (empty device_path auto-discovers IR GREY camera)
+    // Camera settings (empty device_path auto-discovers IR GREY camera when fallback allowed)
     std::string device_path;
+    std::string rgb_device_path;  // Companion built-in YUYV RGB sensor on the same USB device
     uint32_t width = 640;
     uint32_t height = 480;
     bool ir_only = true;
 
-    // Hardware identity pinning (requires real uvcvideo + fixed built-in USB camera + optional VID:PID)
+    // Hardware identity pinning (requires real uvcvideo + fixed built-in USB camera + VID:PID)
     bool verify_hardware = true;
     bool require_fixed_usb = true;
     bool allow_device_fallback = true;
@@ -48,14 +49,23 @@ struct Config {
     double min_face_size = 96.0;
     double min_eye_distance = 32.0;
     double min_sharpness = 18.0;
-    // Mean per-pixel change between lit face crops, in raw 8-bit camera levels. Must stay above
-    // what sensor noise alone produces on a motionless subject (about 0.75 per level of noise).
+    // Mean per-pixel change between lit face crops, in raw 8-bit camera levels.
     double min_raw_temporal_mad = 1.0;
     double min_eye_contrast = 10.0;
+    double min_mouth_contrast = 7.0;
+
+    // Neural Eye-Openness (OCEC-S on IR) & Dual-Camera Anti-Spoofing (MiniFASNet-V2 on RGB)
+    bool require_open_eyes = true;
+    double min_eye_open_prob = 0.55;
+    bool require_rgb_antispoof = true;
+    bool allow_dark_ir_fallback = false;  // Opt-in IR-only fallback in pitch-black rooms (disables RGB check)
+    double min_antispoof_score = 0.75;
+    double min_cross_modal_sim = 0.35;
+    double rgb_min_luma_mean = 12.0;
 
     // Recognition settings
-    double detect_threshold = 0.65;
-    double match_threshold = 0.50;
+    double detect_threshold = 0.72;
+    double match_threshold = 0.70;
     int required_matches = 3;
     int timeout_ms = 3500;
     int num_threads = 4;
@@ -86,6 +96,7 @@ struct Config {
     void enforce_strict_bounds();
 
     std::string resolve_device_path() const;
+    std::string resolve_rgb_device_path() const;
     std::string resolve_models_dir(const std::string& argv0 = "") const;
     std::string resolve_store_dir() const;
     std::string resolve_hmac_key_path() const;

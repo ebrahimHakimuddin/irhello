@@ -26,6 +26,38 @@ double roi_mean(const Frame& f, float x0, float y0, float w, float h) {
     return count > 0 ? sum / static_cast<double>(count) : 0.0;
 }
 
+double patch_stdev_112(const std::vector<uint8_t>& img, int cx, int cy, int rx, int ry) {
+    constexpr int S = 112;
+    if (img.size() != S * S) return 0.0;
+    double s = 0.0, s2 = 0.0;
+    size_t n = 0;
+    for (int y = std::max(0, cy - ry); y <= std::min(S - 1, cy + ry); ++y) {
+        for (int x = std::max(0, cx - rx); x <= std::min(S - 1, cx + rx); ++x) {
+            double v = img[static_cast<size_t>(y) * S + x];
+            s += v;
+            s2 += v * v;
+            ++n;
+        }
+    }
+    if (n == 0) return 0.0;
+    double m = s / static_cast<double>(n);
+    return std::sqrt(std::max(0.0, s2 / static_cast<double>(n) - m * m));
+}
+
+double rect_mean_112(const std::vector<uint8_t>& img, int x0, int y0, int x1, int y1) {
+    constexpr int S = 112;
+    if (img.size() != S * S) return 0.0;
+    double s = 0.0;
+    size_t n = 0;
+    for (int y = std::max(0, y0); y < std::min(S, y1); ++y) {
+        for (int x = std::max(0, x0); x < std::min(S, x1); ++x) {
+            s += img[static_cast<size_t>(y) * S + x];
+            ++n;
+        }
+    }
+    return n > 0 ? s / static_cast<double>(n) : 0.0;
+}
+
 }  // namespace
 
 Frame subtract_ir_ambient(const Frame& lit, const Frame& dark) {
@@ -36,6 +68,7 @@ Frame subtract_ir_ambient(const Frame& lit, const Frame& dark) {
     Frame out;
     out.width = lit.width;
     out.height = lit.height;
+    out.timestamp_us = lit.timestamp_us;
     out.gray.resize(lit.gray.size());
     for (size_t i = 0; i < lit.gray.size(); ++i) {
         int d = static_cast<int>(lit.gray[i]) - static_cast<int>(dark.gray[i]);
@@ -49,7 +82,6 @@ double compute_laplacian_variance(const std::vector<uint8_t>& aligned_112) {
     constexpr int S = 112;
     if (aligned_112.size() != S * S) return 0.0;
 
-    // Evaluate central face region (x in [16..96), y in [16..96)) to avoid border padding
     double sum = 0.0;
     double sum2 = 0.0;
     size_t count = 0;
@@ -81,6 +113,75 @@ double compute_crop_mad(const std::vector<uint8_t>& a, const std::vector<uint8_t
     return sum / static_cast<double>(a.size());
 }
 
+RgbLightState classify_rgb_lighting(const FrameStats& rgb_luma, const Frame* ir_dark,
+                                    const Config& cfg) {
+    // Flashlight / whiteout downgrade attempt
+    if (rgb_luma.mean >= 240.0 || (rgb_luma.p95 >= 253 && rgb_luma.stdev < 8.0)) {
+        return RgbLightState::Saturated;
+    }
+    // Tape-over-RGB-lens downgrade attempt: RGB is pitch-black while IR ambient shows room light
+    const bool rgb_pitch_black =
+        (rgb_luma.mean <= 3.5 && rgb_luma.max_val <= 20 && rgb_luma.stdev <= 3.0);
+    if (rgb_pitch_black && ir_dark != nullptr && ir_dark->stats.mean > 8.0) {
+        return RgbLightState::OccludedTaped;
+    }
+    if (rgb_luma.mean >= cfg.rgb_min_luma_mean && rgb_luma.stdev >= 5.0 && rgb_luma.p95 >= 24) {
+        return RgbLightState::Usable;
+    }
+    return RgbLightState::DimDark;
+}
+
+bool verify_cross_sensor_geometry(const FaceDetection& ir_face, uint32_t ir_w, uint32_t ir_h,
+                                  const FaceDetection& rgb_face, uint32_t rgb_w, uint32_t rgb_h,
+                                  const std::vector<FaceDetection>& rgb_all_faces,
+                                  const Config& cfg, std::string& reason) {
+    if (ir_w == 0 || ir_h == 0 || rgb_w == 0 || rgb_h == 0 ||
+        ir_face.w < 1.0f || ir_face.h < 1.0f || rgb_face.w < 1.0f || rgb_face.h < 1.0f) {
+        reason = "invalid cross-sensor face geometry";
+        return false;
+    }
+
+    // Anti-shoulder-surfing on RGB sensor as well
+    if (rgb_all_faces.size() > 1) {
+        const double primary_area = rgb_face.w * rgb_face.h;
+        for (const auto& f : rgb_all_faces) {
+            if (&f == &rgb_face) continue;
+            if ((f.w * f.h) >= 0.65 * primary_area && f.score >= cfg.detect_threshold) {
+                reason = "multiple prominent faces in RGB frame";
+                return false;
+            }
+        }
+    }
+
+    const double wr = (rgb_face.w / static_cast<double>(rgb_w)) /
+                      (ir_face.w / static_cast<double>(ir_w));
+    const double hr = (rgb_face.h / static_cast<double>(rgb_h)) /
+                      (ir_face.h / static_cast<double>(ir_h));
+    if (wr < 0.55 || wr > 1.75 || hr < 0.55 || hr > 1.75) {
+        reason = "RGB/IR face scale mismatch";
+        return false;
+    }
+
+    const double ir_cx = (ir_face.x + ir_face.w * 0.5) / static_cast<double>(ir_w);
+    const double ir_cy = (ir_face.y + ir_face.h * 0.5) / static_cast<double>(ir_h);
+    const double rgb_cx = (rgb_face.x + rgb_face.w * 0.5) / static_cast<double>(rgb_w);
+    const double rgb_cy = (rgb_face.y + rgb_face.h * 0.5) / static_cast<double>(rgb_h);
+    if (std::abs(rgb_cx - ir_cx) > 0.24 || std::abs(rgb_cy - ir_cy) > 0.16) {
+        reason = "RGB/IR face position mismatch";
+        return false;
+    }
+
+    const double ir_roll = std::atan2(ir_face.landmarks[1].y - ir_face.landmarks[0].y,
+                                      ir_face.landmarks[1].x - ir_face.landmarks[0].x);
+    const double rgb_roll = std::atan2(rgb_face.landmarks[1].y - rgb_face.landmarks[0].y,
+                                       rgb_face.landmarks[1].x - rgb_face.landmarks[0].x);
+    if (std::abs(rgb_roll - ir_roll) > 0.25) {
+        reason = "RGB/IR head roll mismatch";
+        return false;
+    }
+    return true;
+}
+
 LivenessReport evaluate_liveness(
     const Frame& lit_frame,
     const Frame* dark_pair,
@@ -99,7 +200,6 @@ LivenessReport evaluate_liveness(
     }
 
     const auto& lm = primary_face.landmarks;
-    // lm[0]=right_eye (left side of image), lm[1]=left_eye, lm[2]=nose, lm[3]=r_mouth, lm[4]=l_mouth
     const double dx_eye = lm[1].x - lm[0].x;
     const double dy_eye = lm[1].y - lm[0].y;
     rep.eye_distance = std::hypot(dx_eye, dy_eye);
@@ -116,6 +216,11 @@ LivenessReport evaluate_liveness(
     if (!(lm[2].y > eye_y + 0.15 * rep.eye_distance &&
           mouth_y > lm[2].y + 0.12 * rep.eye_distance)) {
         rep.reject_reason = "invalid facial geometry";
+        return rep;
+    }
+    const double mouth_w = std::hypot(lm[4].x - lm[3].x, lm[4].y - lm[3].y);
+    if (mouth_w < 0.40 * rep.eye_distance || mouth_w > 1.35 * rep.eye_distance) {
+        rep.reject_reason = "mouth geometry abnormal (possible occlusion)";
         return rep;
     }
 
@@ -159,7 +264,6 @@ LivenessReport evaluate_liveness(
         return rep;
     }
 
-    // Reject glossy/specular-flooded spoofs where >35% of central face is clipped at 255
     {
         constexpr int S = 112;
         size_t clipped = 0, total = 0;
@@ -175,37 +279,41 @@ LivenessReport evaluate_liveness(
         }
     }
 
-    // 4b. Eye regions must carry IR texture. Rejects covered eyes and flat prints; it does not
-    //     tell open eyes from closed ones.
-    // Right eye ~(38, 52), Left eye ~(74, 52) on 112x112 aligned crop
+    // 4b. Eye & mouth local IR contrast (rejects featureless/covered eye or mouth regions)
     {
-        constexpr int S = 112;
-        auto patch_stdev = [&](int cx, int cy, int rx, int ry) -> double {
-            double s = 0.0, s2 = 0.0;
-            size_t n = 0;
-            for (int y = std::max(0, cy - ry); y <= std::min(S - 1, cy + ry); ++y) {
-                for (int x = std::max(0, cx - rx); x <= std::min(S - 1, cx + rx); ++x) {
-                    double v = aligned_112[static_cast<size_t>(y) * S + x];
-                    s += v;
-                    s2 += v * v;
-                    ++n;
-                }
-            }
-            if (n == 0) return 0.0;
-            double m = s / static_cast<double>(n);
-            return std::sqrt(std::max(0.0, s2 / static_cast<double>(n) - m * m));
-        };
-        double e1 = patch_stdev(38, 52, 10, 6);
-        double e2 = patch_stdev(74, 52, 10, 6);
+        double e1 = patch_stdev_112(aligned_112, 38, 52, 10, 6);
+        double e2 = patch_stdev_112(aligned_112, 74, 52, 10, 6);
         rep.eye_contrast = std::min(e1, e2);
         if (rep.eye_contrast < cfg.min_eye_contrast) {
-            rep.reject_reason = "eye-region IR contrast too low (covered eyes or flat print)";
+            rep.reject_reason = "eye-region IR contrast too low";
+            return rep;
+        }
+        rep.mouth_contrast = patch_stdev_112(aligned_112, 56, 92, 16, 10);
+        if (rep.mouth_contrast < cfg.min_mouth_contrast) {
+            rep.reject_reason = "mouth-region IR contrast too low (possible occlusion)";
             return rep;
         }
     }
 
-    // 5. The face must have changed since the last accepted frame by more than sensor noise
+    // 4c. Raw IR lower/upper face albedo balance (catches hand/mask over lower face via 1/d^2)
+    if (raw_aligned_112.size() == 112 * 112) {
+        double upper_mean = rect_mean_112(raw_aligned_112, 24, 24, 88, 46);
+        double lower_mean = rect_mean_112(raw_aligned_112, 28, 78, 84, 104);
+        if (upper_mean > 10.0) {
+            rep.albedo_ratio = lower_mean / upper_mean;
+            if (rep.albedo_ratio < 0.40 || rep.albedo_ratio > 1.45) {
+                rep.reject_reason = "lower/upper IR reflectance abnormal (possible face occlusion)";
+                return rep;
+            }
+        }
+    }
+
+    // 5. Anti-replay: raw pixel change across consecutive lit frames using identical landmarks
     if (prev_raw_aligned_112 != nullptr) {
+        if (raw_aligned_112.size() != prev_raw_aligned_112->size()) {
+            rep.reject_reason = "raw alignment unavailable";
+            return rep;
+        }
         rep.temporal_mad = compute_crop_mad(raw_aligned_112, *prev_raw_aligned_112);
         if (rep.temporal_mad < cfg.min_raw_temporal_mad) {
             rep.reject_reason = "static/replayed frame detected";

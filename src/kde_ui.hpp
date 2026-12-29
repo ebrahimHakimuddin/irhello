@@ -43,6 +43,7 @@ struct LiveFrameUpdate {
     bool liveness_ok = false;
     double ir_delta = 0.0;
     double sharpness = 0.0;
+    float eye_open_min = -1.0f;
     std::string liveness_reason;
     float similarity = -1.0f;
     std::string match_label;

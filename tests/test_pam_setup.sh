@@ -9,8 +9,8 @@ printf '#!/bin/sh\nexit 0\n' > "$work/stub/systemctl"; chmod +x "$work/stub/syst
 export PATH="$work/stub:$PATH"
 vendor() { printf '#%%PAM-1.0\nauth\t\tinclude\t\tsystem-auth\n-auth optional pam_x.so\naccount\t\tinclude\t\tsystem-auth\n'; }
 for t in sudo kde polkit-1 plasmalogin; do vendor > "/etc/pam.d/$t"; done
-printf 'device_path = /dev/v4l/by-path/x\npinned_usb_vid = 0408\npinned_usb_pid = 546a\n' > /etc/irhello/config.ini
-: > /etc/irhello/hmac.key
+printf 'device_path = /dev/v4l/by-path/x\nrgb_device_path = /dev/v4l/by-path/rgb\npinned_usb_vid = 0408\npinned_usb_pid = 546a\n' > /etc/irhello/config.ini
+: > /etc/irhello/master.key.cred
 
 "$tool" enable recommended >/dev/null
 check "recommended enables kde" "grep -q pam_irhello.so /etc/pam.d/kde"

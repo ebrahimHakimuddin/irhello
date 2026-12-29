@@ -22,7 +22,7 @@ finish() {
 }
 policy() { $CC $CFLAGS tests/test_session_policy.c src/session_policy.c $wraps -lsystemd -o "$W/policy" && "$W/policy"; }
 live() { $CC $CFLAGS tests/live_policy.c src/session_policy.c -lsystemd -o "$W/live" && "$W/live" "$W/live.sock"; }
-verifier() { $CXX $CXXFLAGS tests/test_verifier.cpp src/verifier.cpp -o "$W/verifier" && "$W/verifier"; }
+verifier() { $CXX $CXXFLAGS tests/test_verifier.cpp src/verifier.cpp src/liveness.cpp -o "$W/verifier" && "$W/verifier"; }
 pam_module() {
     $CC -std=gnu11 -O1 -Wall -Wextra -Isrc -fPIC -shared -DIRHELLO_SOCKET_PATH="\"$W/fake.sock\"" \
         src/pam_irhello.c tests/pam_module_stubs.c -Wl,--wrap=explicit_bzero -lpam -o "$W/pam_irhello.so" &&
@@ -58,7 +58,11 @@ run "verification loop (scripted camera)" verifier
 # Private /etc/irhello and /etc/pam.d, no syslog, models owned by the namespace's root
 cat > "$W/ns.sh" <<'NS'
 set -e
-mkdir -p "$W/ns/$1/etc" "$W/ns/$1/pamd"
+mkdir -p "$W/ns/$1/etc" "$W/ns/$1/pamd" "$W/ns/$1/creds"
+chmod 700 "$W/ns/$1/creds"
+head -c 32 /dev/urandom > "$W/ns/$1/creds/master_key"
+chmod 600 "$W/ns/$1/creds/master_key"
+export CREDENTIALS_DIRECTORY="$W/ns/$1/creds"
 mount --bind "$W/ns/$1/etc" /etc/irhello
 mount --bind "$W/ns/$1/pamd" /etc/pam.d
 shift
@@ -80,8 +84,8 @@ if [[ -f /usr/lib/security/pam_irhello.so && -x /usr/bin/irhello ]]; then
 else
     skip "irhello-pam (irhello is not installed)"
 fi
-if unshare --map-auto --map-root-user -m true 2>/dev/null && [[ -f models/arcface_w600k_r50.onnx && -d /usr/share/irhello/models ]]; then
-    printf 'device_path = /dev/v4l/by-path/none\npinned_usb_vid = 0\npinned_usb_pid = 0\n' > "$W/daemon.ini"
+if unshare --map-auto --map-root-user -m true 2>/dev/null && [[ -f models/arcface_w600k_r50.onnx && -f models/MiniFASNetV2.onnx && -f models/ocec_s.onnx && -d /usr/share/irhello/models ]]; then
+    printf 'device_path = /dev/v4l/by-path/none\nrgb_device_path = /dev/v4l/by-path/none-rgb\npinned_usb_vid = 0\npinned_usb_pid = 0\n' > "$W/daemon.ini"
     run "irhellod end to end" unshare --map-auto --map-root-user -m bash "$W/ns.sh" daemon bash -c '
         cp "$W/daemon.ini" /etc/irhello/config.ini; chmod 644 /etc/irhello/config.ini
         install -dm700 /etc/irhello/users

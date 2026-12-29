@@ -54,6 +54,8 @@ install -o root -g root -Dm755 "$ROOT_DIR/build/pam_irhello.so" /usr/lib/securit
 echo "Installing SHA-256 verified ONNX models -> /usr/share/irhello/models/"
 install -o root -g root -Dm644 "$ROOT_DIR/models/face_detection_yunet_2023mar.onnx" /usr/share/irhello/models/face_detection_yunet_2023mar.onnx
 install -o root -g root -Dm644 "$ROOT_DIR/models/arcface_w600k_r50.onnx" /usr/share/irhello/models/arcface_w600k_r50.onnx
+install -o root -g root -Dm644 "$ROOT_DIR/models/MiniFASNetV2.onnx" /usr/share/irhello/models/MiniFASNetV2.onnx
+install -o root -g root -Dm644 "$ROOT_DIR/models/ocec_s.onnx" /usr/share/irhello/models/ocec_s.onnx
 
 if [[ -d "$ROOT_DIR/third_party/onnxruntime/lib" ]]; then
     echo "Installing root-owned libonnxruntime -> /usr/local/lib/irhello/"
@@ -70,15 +72,12 @@ if [[ ! -f /etc/irhello/config.ini ]]; then
     install -o root -g root -Dm644 "$ROOT_DIR/config.ini" /etc/irhello/config.ini
 fi
 
-if [[ ! -f /etc/irhello/hmac.key ]]; then
-    umask 077
-    head -c 32 /dev/urandom > /etc/irhello/hmac.key
-    chown root:root /etc/irhello/hmac.key
-    chmod 600 /etc/irhello/hmac.key
-fi
+/usr/local/bin/irhello migrate-store || true
 
 if ! grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' /etc/irhello/config.ini ||
-   ! grep -qE '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini; then
+   ! grep -qE '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini ||
+   { ! grep -qE '^rgb_device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini &&
+     ! grep -qE '^require_rgb_antispoof[[:space:]]*=[[:space:]]*(false|0|no|off)[[:space:]]*$' /etc/irhello/config.ini; }; then
     /usr/local/bin/irhello pin-camera || true
 fi
 

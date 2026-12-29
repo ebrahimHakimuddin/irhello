@@ -72,6 +72,8 @@ for _ in range(200):
 time.sleep(0.2)
 
 check(ask("PING") == "PONG\n", "ping")
+status_resp = ask("STATUS")
+check("STORE_FORMAT=v4-aes256gcm\n" in status_resp and status_resp.endswith("END\n"), "status reports v4 store")
 
 # per-user cap: the third connection of one user is turned away at once, others still get in
 held = [hold(1, 2)]

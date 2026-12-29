@@ -143,19 +143,32 @@ preflight_enable() {
         echo "Error: irhello binary is missing." >&2
         exit 1
     fi
-    if [[ ! -f /etc/irhello/config.ini || ! -f /etc/irhello/hmac.key ]]; then
-        echo "Error: /etc/irhello/config.ini or hmac.key missing." >&2
+    if [[ ! -f /etc/irhello/config.ini ]]; then
+        echo "Error: /etc/irhello/config.ini missing." >&2
         exit 1
+    fi
+    if [[ ! -f /etc/irhello/master.key.cred ]]; then
+        echo "Sealing master key & migrating face store (v4-aes256gcm)..."
+        if ! "$bin" migrate-store; then
+            echo "Error: failed to initialize /etc/irhello/master.key.cred." >&2
+            exit 1
+        fi
     fi
 
     # PAM only works with a camera pinned by USB ID and physical port, so pin it now if it is not
     local cfg=/etc/irhello/config.ini
+    local rgb_ok=0
+    if file_matches '^rgb_device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' "$cfg" ||
+       file_matches '^require_rgb_antispoof[[:space:]]*=[[:space:]]*(false|0|no|off)[[:space:]]*$' "$cfg"; then
+        rgb_ok=1
+    fi
     if ! file_matches '^pinned_usb_vid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' "$cfg" ||
        ! file_matches '^pinned_usb_pid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' "$cfg" ||
-       ! file_matches '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' "$cfg"; then
-        echo "Pinning built-in IR camera USB hardware ID in /etc/irhello/config.ini..."
+       ! file_matches '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' "$cfg" ||
+       [[ $rgb_ok -eq 0 ]]; then
+        echo "Pinning built-in IR + companion RGB camera hardware IDs in /etc/irhello/config.ini..."
         if ! "$bin" pin-camera; then
-            echo "Error: refused to enable PAM without a pinned built-in IR camera." >&2
+            echo "Error: refused to enable PAM without a pinned built-in IR+RGB camera (use 'irhello pin-camera --ir-only' on IR-only laptops)." >&2
             exit 1
         fi
     fi

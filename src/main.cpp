@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <pwd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -55,12 +56,14 @@ std::string fourcc_str(uint32_t f) {
 
 void print_usage() {
     std::cout
-        << "irhello - High-Security IR Face Authentication for Linux\n\n"
+        << "irhello - High-Security Dual-Sensor (IR+RGB) Face Authentication for Linux (v2.0.0)\n\n"
         << "Usage:\n"
         << "  irhello status [--user USER] [--config PATH]\n"
         << "  irhello security-check [--user USER] [--config PATH]\n"
-        << "  irhello pin-camera [--config PATH]   (pins local IR camera USB VID:PID & path; root always\n"
-        << "                                        writes /etc/irhello/config.ini)\n"
+        << "  irhello pin-camera [--config PATH]   (pins local IR + companion RGB USB VID:PID & paths)\n"
+        << "  irhello migrate-store                (root-only; seals TPM2/host master key & migrates v3 -> v4)\n"
+        << "  irhello seal-key                     (root-only; upgrades sealed master key to host+tpm2)\n"
+        << "  irhello rekey --reset                (root-only; fresh sealed key & clears unreadable store)\n"
         << "  irhello write-config                 (root-only; reads validated INI from stdin)\n"
         << "  irhello probe [--frames N] [--save PATH] [--config PATH]\n"
         << "  irhello probe-emitter [--config PATH]\n"
@@ -131,8 +134,8 @@ int cmd_status(const irhello::Config& cfg, const std::string& argv0, const std::
     irhello::FaceStore store(store_dir, hmac_path);
     std::vector<irhello::StoredFace> faces;
     std::string serr;
-    bool store_ok = store.load_user_checked(user, false, faces, serr);
-    std::cout << "Store dir:        " << store_dir << " (HMAC=" << (store_ok ? "OK" : serr) << ")\n";
+    bool store_ok = store.load_user_checked(user, false, faces, serr, true);
+    std::cout << "Store dir:        " << store_dir << " (v4-aes256gcm=" << (store_ok ? "OK" : serr) << ")\n";
     std::cout << "Enrolled faces:   " << faces.size() << " (for " << user << ")\n";
 
     auto lo = irhello::check_lockout(user, cfg.max_failures, cfg.lockout_seconds);
@@ -158,40 +161,47 @@ int cmd_security_check(const irhello::Config& cfg, const std::string& argv0, con
     };
 
     std::string err;
-    // 1. Hardware camera verification
+    // 1. Hardware camera verification (IR + companion RGB)
     {
         irhello::IrCamera cam;
         bool ok = cam.open(cfg, err);
-        check("Camera UVC driver & USB VID:PID pin", ok,
+        check("IR Camera UVC driver & USB VID:PID pin", ok,
               ok ? ("verified uvcvideo " + cfg.pinned_usb_vid + ":" + cfg.pinned_usb_pid) : err);
+        if (ok && cfg.require_rgb_antispoof) {
+            irhello::RgbCamera rgb;
+            bool busy = false;
+            std::string rerr;
+            bool rok = rgb.open(cfg, cam.hardware_id(), rerr, &busy);
+            check("Companion RGB Camera pin", rok || busy,
+                  rok ? ("verified same USB device (" + rgb.device_path() + ")")
+                      : (busy ? "busy (another app is using RGB right now)" : rerr));
+            rgb.close();
+        }
         cam.close();
     }
 
-    // 2. ONNX model SHA-256 verification
+    // 2. ONNX model SHA-256 verification (all 4 pinned models)
     std::string models_dir = cfg.resolve_models_dir(argv0);
-    {
-        bool ok = irhello::verify_file_sha256(
-            (fs::path(models_dir) / irhello::kYuNetModelFile).string(),
-            irhello::kYuNetSha256, err);
-        check("YuNet ONNX SHA-256", ok, ok ? irhello::kYuNetSha256 : err);
-    }
-    {
-        bool ok = irhello::verify_file_sha256(
-            (fs::path(models_dir) / irhello::kRecModelFile).string(),
-            irhello::kRecModelSha256, err);
-        check("ArcFace w600k_r50 (512-d) ONNX SHA-256", ok, ok ? irhello::kRecModelSha256 : err);
-    }
+    auto check_model = [&](const char* label, const char* file, const char* sha) {
+        std::string merr;
+        bool ok = irhello::verify_file_sha256((fs::path(models_dir) / file).string(), sha, merr);
+        check(label, ok, ok ? sha : merr);
+    };
+    check_model("YuNet ONNX SHA-256", irhello::kYuNetModelFile, irhello::kYuNetSha256);
+    check_model("ArcFace w600k_r50 (512-d) ONNX SHA-256", irhello::kRecModelFile, irhello::kRecModelSha256);
+    check_model("MiniFASNet-V2 Anti-Spoof ONNX SHA-256", irhello::kAntiSpoofModelFile, irhello::kAntiSpoofSha256);
+    check_model("OCEC-S Open-Eye ONNX SHA-256", irhello::kEyeModelFile, irhello::kEyeSha256);
 
-    // 3. Local or system HMAC face store
+    // 3. Encrypted face store (v4-aes256gcm)
     {
         irhello::FaceStore store(cfg.resolve_store_dir(), cfg.resolve_hmac_key_path());
         std::vector<irhello::StoredFace> faces;
-        bool ok = store.load_user_checked(user, geteuid() == 0, faces, err);
-        check("Face store HMAC-SHA256", ok,
-              ok ? (std::to_string(faces.size()) + " enrolled model(s) verified") : err);
+        bool ok = store.load_user_checked(user, geteuid() == 0, faces, err, geteuid() != 0);
+        check("Face store (v4-aes256gcm)", ok,
+              ok ? (std::to_string(faces.size()) + " enrolled model(s) authenticated") : err);
     }
 
-    // 4. System PAM installation checks
+    // 4. System PAM & TPM 2.0 sealed credential checks
     std::string sys_bin;
     if (fs::exists("/usr/bin/irhello")) sys_bin = "/usr/bin/irhello";
     else if (fs::exists("/usr/local/bin/irhello")) sys_bin = "/usr/local/bin/irhello";
@@ -200,15 +210,40 @@ int cmd_security_check(const irhello::Config& cfg, const std::string& argv0, con
         bool ok = irhello::verify_root_owned_secure(sys_bin, false, false, err);
         check("System binary " + sys_bin, ok, ok ? "root-owned, non-writable" : err);
     } else {
-        std::cout << "[INFO] System binary not installed yet (install via paru -S irhello or sudo ./scripts/install.sh)\n";
+        std::cout << "[INFO] System binary not installed yet (install via makepkg -si or sudo ./scripts/install.sh)\n";
     }
     if (fs::exists("/etc/irhello/config.ini")) {
         bool ok = irhello::verify_root_owned_secure("/etc/irhello/config.ini", false, false, err);
         check("System config /etc/irhello/config.ini", ok, ok ? "root-owned, non-writable" : err);
     }
-    if (fs::exists("/etc/irhello/hmac.key")) {
-        bool ok = irhello::verify_root_owned_secure("/etc/irhello/hmac.key", true, false, err);
-        check("System HMAC key /etc/irhello/hmac.key", ok, ok ? "root-owned, 0600" : err);
+    if (fs::exists(irhello::kSystemMasterCredPath)) {
+        bool ok = irhello::verify_root_owned_secure(irhello::kSystemMasterCredPath, true, false, err);
+        auto meta = irhello::read_master_key_meta();
+        std::string sha_err;
+        std::string actual_sha = (geteuid() == 0)
+                                     ? irhello::compute_file_sha256_hex(irhello::kSystemMasterCredPath, sha_err)
+                                     : "";
+        if (ok && geteuid() == 0 && !meta.cred_sha256.empty() &&
+            !irhello::constant_time_hex_eq(actual_sha, meta.cred_sha256)) {
+            ok = false;
+            err = "master.key.cred SHA-256 does not match master.key.meta";
+        }
+        bool tpm = irhello::has_tpm2_hardware();
+        std::string detail = ok ? ("root-owned 0600, backend=" +
+                                   (meta.backend.empty() ? "unknown" : meta.backend) +
+                                   (tpm ? " (TPM 2.0 present)" : " (no TPM 2.0)"))
+                                : err;
+        if (ok && tpm && meta.backend == "host") {
+            detail += " — run 'sudo irhello seal-key' to upgrade to host+tpm2";
+        }
+        check("Sealed master key " + std::string(irhello::kSystemMasterCredPath), ok, detail);
+    } else if (fs::exists("/etc/irhello/hmac.key")) {
+        check("Sealed master key", false,
+              "legacy plaintext /etc/irhello/hmac.key present — run 'sudo irhello migrate-store'");
+    }
+    if (fs::exists("/etc/irhello/hmac.key") && fs::exists(irhello::kSystemMasterCredPath)) {
+        check("Legacy plaintext key cleanup", false,
+              "/etc/irhello/hmac.key still present — run 'sudo irhello migrate-store'");
     }
 
     // 5. Config syntax & active liveness settings
@@ -216,10 +251,11 @@ int cmd_security_check(const irhello::Config& cfg, const std::string& argv0, con
           cfg.load_warning.empty()
               ? "all parsed keys valid"
               : ("malformed value for key '" + cfg.load_warning + "' (fell back to default)"));
-    check("Active IR pulse liveness", cfg.require_ir_pulse && cfg.use_ambient_subtraction,
-          "require_ir_pulse=" + std::string(cfg.require_ir_pulse ? "true" : "false") +
-              ", ambient_sub=" + std::string(cfg.use_ambient_subtraction ? "true" : "false") +
-              ", min_delta=" + std::to_string(cfg.min_ir_pulse_delta));
+    check("Active IR + Neural Liveness",
+          cfg.require_ir_pulse && cfg.use_ambient_subtraction && cfg.require_open_eyes,
+          "ir_pulse=true, open_eyes=" + std::string(cfg.require_open_eyes ? "true" : "false") +
+              ", rgb_antispoof=" + std::string(cfg.require_rgb_antispoof ? "true" : "false") +
+              ", match_threshold=" + std::to_string(cfg.match_threshold));
 
     return issues == 0 ? 0 : 1;
 }
@@ -478,6 +514,16 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
             std::cout << "  Skipped frame (" << live.reject_reason << ")\n";
             continue;
         }
+        if (cfg.require_open_eyes) {
+            auto eyes = engine.classify_eyes_ir(proc, *best);
+            if (!eyes.ok || eyes.right_prob < static_cast<float>(cfg.min_eye_open_prob) ||
+                eyes.left_prob < static_cast<float>(cfg.min_eye_open_prob)) {
+                std::cout << "  Skipped frame (eyes not clearly open: R=" << std::fixed
+                          << std::setprecision(2) << eyes.right_prob
+                          << ", L=" << eyes.left_prob << ")\n";
+                continue;
+            }
+        }
 
         if (!collected.empty()) {
             float sim = irhello::FaceEngine::cosine_similarity(collected[0], *emb);
@@ -521,10 +567,10 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
     }
 
     if (geteuid() == 0) {
-        irhello::audit_log(LOG_INFO, "Enrolled HMAC-signed IR face model #" +
+        irhello::audit_log(LOG_INFO, "Enrolled AES-256-GCM encrypted face model #" +
                                          std::to_string(new_id) + " for user '" + user + "'");
     }
-    std::cout << "Enrolled HMAC-signed face model #" << new_id << " for '" << user
+    std::cout << "Enrolled AES-256-GCM encrypted face model #" << new_id << " for '" << user
               << "' in " << store.user_file_path(user) << "\n";
     return 0;
 }
@@ -543,7 +589,40 @@ int run_verification(const irhello::Config& cfg, const std::string& argv0,
     return 2;
 }
 
-int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_path) {
+void run_systemctl_quiet(const std::vector<const char*>& args) {
+    if (!fs::exists("/usr/bin/systemctl") || !fs::exists("/run/systemd/system")) return;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            ::dup2(dn, STDIN_FILENO);
+            ::dup2(dn, STDOUT_FILENO);
+            ::dup2(dn, STDERR_FILENO);
+            ::close(dn);
+        }
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>("/usr/bin/systemctl"));
+        for (const char* a : args) argv.push_back(const_cast<char*>(a));
+        argv.push_back(nullptr);
+        static char kP[] = "PATH=/usr/bin:/bin";
+        char* const envp[] = {kP, nullptr};
+        ::execve("/usr/bin/systemctl", argv.data(), envp);
+        ::_exit(127);
+    }
+    if (pid > 0) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+void recover_irhellod_units() {
+    run_systemctl_quiet({"reset-failed", "irhellod.socket", "irhellod.service"});
+    run_systemctl_quiet({"restart", "irhellod.socket"});
+    run_systemctl_quiet({"try-restart", "irhellod.service"});
+}
+
+int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_path,
+                   bool allow_ir_only) {
     if (geteuid() == 0 && !explicit_cfg_path.empty()) {
         std::cerr << "pin-camera as root always writes /etc/irhello/config.ini; --config is not allowed.\n";
         return 1;
@@ -556,6 +635,16 @@ int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_p
     }
     if (bypath.empty()) {
         std::cerr << "No stable /dev/v4l/by-path/ link exists for " << dev << "; cannot pin it.\n";
+        return 1;
+    }
+
+    std::string rgb_bypath, rgb_err;
+    bool has_rgb = irhello::detect_companion_rgb_bypath(dev, rgb_bypath, rgb_err);
+    if (!has_rgb && !allow_ir_only) {
+        std::cerr << "Error: could not detect companion RGB camera on the same built-in USB device: "
+                  << rgb_err << "\n"
+                  << "Refusing to silently disable RGB neural anti-spoofing.\n"
+                  << "If this laptop truly has no RGB camera, re-run with: sudo irhello pin-camera --ir-only\n";
         return 1;
     }
 
@@ -595,6 +684,13 @@ int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_p
     };
 
     set_key("device_path", bypath);
+    if (has_rgb) {
+        set_key("rgb_device_path", rgb_bypath);
+        set_key("require_rgb_antispoof", "true");
+    } else {
+        set_key("rgb_device_path", "");
+        set_key("require_rgb_antispoof", "false");
+    }
     set_key("verify_hardware", "true");
     set_key("pinned_usb_vid", vid);
     set_key("pinned_usb_pid", pid);
@@ -608,10 +704,102 @@ int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_p
         return 1;
     }
 
-    std::cout << "Pinned IR camera in " << target_cfg << ":\n"
-              << "  device_path    = " << bypath << "\n"
-              << "  pinned_usb_vid = " << vid << "\n"
-              << "  pinned_usb_pid = " << pid << "\n";
+    std::cout << "Pinned built-in camera(s) in " << target_cfg << ":\n"
+              << "  device_path     = " << bypath << "\n"
+              << "  rgb_device_path = " << (has_rgb ? rgb_bypath : "(none detected)") << "\n"
+              << "  pinned_usb_vid  = " << vid << "\n"
+              << "  pinned_usb_pid  = " << pid << "\n";
+    return 0;
+}
+
+int cmd_migrate_store() {
+    if (geteuid() != 0) {
+        std::cerr << "migrate-store must be run as root.\n";
+        return 1;
+    }
+    std::string backend, err;
+    if (!irhello::ensure_system_master_cred(backend, err)) {
+        std::cerr << "Error sealing master key: " << err << "\n";
+        return 1;
+    }
+
+    irhello::FaceStore store("/etc/irhello/users", "/etc/irhello/hmac.key");
+    int migrated = 0, already_v4 = 0;
+    if (!store.migrate_all_v3_to_v4(migrated, already_v4, err)) {
+        std::cerr << "Store migration refused an invalid/tampered file: " << err << "\n";
+        std::cerr << "Legacy /etc/irhello/hmac.key was NOT removed. Inspect or reset with 'irhello remove --user USER all'.\n";
+        return 1;
+    }
+
+    if (fs::exists("/etc/irhello/hmac.key")) {
+        std::string del_err;
+        if (!irhello::secure_delete_file("/etc/irhello/hmac.key", del_err)) {
+            std::cerr << "Warning: failed to wipe legacy /etc/irhello/hmac.key: " << del_err << "\n";
+        }
+    }
+
+    recover_irhellod_units();
+    std::cout << "Face store ready (format=v4-aes256gcm, key_backend=" << backend
+              << ", migrated=" << migrated << ", already_v4=" << already_v4 << ").\n";
+    return 0;
+}
+
+int cmd_seal_key() {
+    if (geteuid() != 0) {
+        std::cerr << "seal-key must be run as root.\n";
+        return 1;
+    }
+    irhello::SecureKey key;
+    std::string cur_backend, err;
+    if (!irhello::load_master_key("", true, key, cur_backend, err)) {
+        std::cerr << "Error loading current sealed key: " << err << "\n";
+        return 1;
+    }
+    std::string new_backend;
+    if (!irhello::seal_master_key_cred(key, irhello::kSystemMasterCredPath,
+                                       irhello::kSystemMasterMetaPath, true, new_backend, err)) {
+        std::cerr << "Error re-sealing master key: " << err << "\n";
+        return 1;
+    }
+    irhello::audit_log(LOG_INFO, "Re-sealed master key (" + cur_backend + " -> " + new_backend + ")");
+    recover_irhellod_units();
+    std::cout << "Re-sealed /etc/irhello/master.key.cred (backend=" << new_backend
+              << "; existing enrolled faces preserved).\n";
+    return 0;
+}
+
+int cmd_rekey(bool confirm_reset) {
+    if (geteuid() != 0) {
+        std::cerr << "rekey must be run as root.\n";
+        return 1;
+    }
+    if (!confirm_reset) {
+        std::cerr << "Refusing to wipe enrolled face store without --reset.\n"
+                  << "Usage: sudo irhello rekey --reset\n";
+        return 1;
+    }
+    std::error_code ec;
+    if (fs::exists("/etc/irhello/users")) {
+        for (const auto& entry : fs::directory_iterator("/etc/irhello/users", ec)) {
+            if (entry.path().extension() == ".faces") {
+                fs::remove(entry.path(), ec);
+            }
+        }
+    }
+    std::string del_err;
+    irhello::secure_delete_file(irhello::kSystemMasterCredPath, del_err);
+    irhello::secure_delete_file(irhello::kSystemMasterMetaPath, del_err);
+    irhello::secure_delete_file("/etc/irhello/hmac.key", del_err);
+
+    std::string backend, err;
+    if (!irhello::ensure_system_master_cred(backend, err)) {
+        std::cerr << "Error generating fresh sealed key: " << err << "\n";
+        return 1;
+    }
+    irhello::audit_log(LOG_WARNING, "Generated fresh sealed master key via rekey --reset (backend=" + backend + ")");
+    recover_irhellod_units();
+    std::cout << "Generated fresh sealed master key (backend=" << backend
+              << ") and cleared old face stores. Re-enroll via IR Hello.\n";
     return 0;
 }
 
@@ -716,6 +904,8 @@ int main(int argc, char** argv) {
     int frames = 20;
     int samples = 3;
     bool quiet = false;
+    bool reset_flag = false;
+    bool ir_only_flag = false;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -726,6 +916,8 @@ int main(int argc, char** argv) {
         else if (a == "--frames" && i + 1 < argc) frames = std::max(1, std::stoi(argv[++i]));
         else if (a == "--samples" && i + 1 < argc) samples = std::max(1, std::stoi(argv[++i]));
         else if (a == "--quiet" || a == "-q") quiet = true;
+        else if (a == "--reset") reset_flag = true;
+        else if (a == "--ir-only") ir_only_flag = true;
         else if (a == "--help" || a == "-h") {
             print_usage();
             return 0;
@@ -756,7 +948,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "status") return cmd_status(cfg, argv[0], user);
     if (cmd == "security-check") return cmd_security_check(cfg, argv[0], user);
-    if (cmd == "pin-camera") return cmd_pin_camera(cfg, config_path);
+    if (cmd == "pin-camera") return cmd_pin_camera(cfg, config_path, ir_only_flag);
+    if (cmd == "migrate-store") return cmd_migrate_store();
+    if (cmd == "seal-key") return cmd_seal_key();
+    if (cmd == "rekey") return cmd_rekey(reset_flag);
     if (cmd == "write-config") return cmd_write_config();
     if (cmd == "probe") return cmd_probe(cfg, frames, save_path);
     if (cmd == "probe-emitter") return cmd_probe_emitter(cfg);

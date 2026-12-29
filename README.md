@@ -5,7 +5,7 @@
 <h1 align="center">IR Hello (<code>irhello</code>)</h1>
 
 <p align="center">
-  Native C++20 active-IR facial authentication for Linux with a KDE Plasma 6 UI and hardened PAM module.
+  Native C++20 dual-sensor (Active-IR + RGB) neural facial authentication for Linux with TPM 2.0 sealed templates, KDE Plasma 6 UI, and hardened PAM module.
 </p>
 
 > [!WARNING]
@@ -16,27 +16,36 @@
 
 ### Tested On (Non-Invasive Hardware Profile)
 - **Laptop:** HP ZBook Power 16 inch G11 A Mobile Workstation PC
-- **IR Camera:** Quanta Computer HP 5MP / IR Camera (`USB 0408:546a`, `uvcvideo`, `640×480 GREY`, MS-XU Unit `7` Selector `0x06`, alternating active 850 nm IR flood)
+- **Cameras:** Quanta Computer HP 5MP / IR Camera (`USB 0408:546a`, `uvcvideo`, `removable=fixed` — dual `640×480 GREY` IR with MS-XU Unit `7` Selector `0x06` active 850 nm flood + companion `640×480 YUYV` RGB)
+- **TPM:** Hardware TPM 2.0 (`/dev/tpmrm0`, `systemd-creds --with-key=host+tpm2`)
 - **OS & Desktop:** Arch Linux (rolling), Linux 6.18 LTS, KDE Plasma 6 (Wayland, `plasmalogin`)
 
 ---
 
-## Features & Security Architecture
+## Features & Security Architecture (`v2.0.0`)
 
 - **Zero Python / `dlib` runtime:** Pure C++20 + ONNX Runtime CPU — immune to Arch Python version upgrades.
-- **512-d ArcFace ResNet50 + YuNet:** Runs `face_detection_yunet_2023mar.onnx` (~7 ms) + closed-form 5-point similarity alignment + InsightFace `arcface_w600k_r50.onnx` (~43 ms) on CPU.
-- **Active 850 nm IR Liveness & Anti-Spoofing (`src/liveness.cpp`):**
-  - Pairs alternating IR-flood-ON and IR-flood-OFF frames and enforces a face-ROI active IR reflectance jump (`ΔIR >= 25.0`, dark and lit frame at most 2 frames apart), rejecting phone/monitor screens and passive photos.
-  - Performs ambient subtraction (`clamp(F_lit - F_dark, 0, 255)`) before recognition.
-  - Enforces Laplacian sharpness, eye-region texture, glossy-print specular saturation limits, face geometry sanity, anti-shoulder-surfing (rejects a second prominent face), and a minimum frame-to-frame change measured in raw camera levels, across **3 consecutive** matching lit frames (`cosine >= 0.50`). Any miss starts the count over.
-  - **Limits:** this is a single 2D IR camera without depth. It does not detect closed eyes and cannot rule out a good IR-reflective print or mask.
-- **Physical Camera Cover:** Detects when a mechanical bezel shutter blocks the IR sensor (6 consecutive pitch-black frames, ~0.45 s), asks you to open it, waits up to 5 s, and otherwise falls back to the password without a lockout penalty.
-- **Hardware Identity Pinning (`src/security.cpp`):** Verifies the opened camera `fd` via `/sys/dev/char/81:<minor>` to require the real `uvcvideo` kernel driver (blocking `v4l2loopback` virtual cameras) and a device the kernel reports as built in (`removable = fixed`). PAM also requires a pinned USB `VID:PID` and a `/dev/v4l/by-path/` device, which `irhello pin-camera` sets up.
-- **Cryptographic Integrity:** Pins SHA-256 hashes of both ONNX models and signs `/etc/irhello/users/<user>.faces` with **HMAC-SHA256** using a root-only 256-bit key (`/etc/irhello/hmac.key`, `0600`). The signature covers the user name, so one user's file is not valid for another.
-- **Daemon + PAM module:** `pam_irhello.so` sends `VERIFY <user> <service>` to the socket-activated, sandboxed `irhellod` over `/run/irhello/auth.sock`. The daemon keeps the models loaded, owns the camera and the face store, and exits when idle. On a miss, timeout or error the module returns `PAM_IGNORE`, so you simply get the password prompt.
-- **Local sessions only (`src/session_policy.c`):** PAM module and daemon both apply the same logind rules to the kernel-verified requester: it must belong to the user holding the active local `seat0` session. `sudo` and `polkit-1` are additionally refused while that user has a remote (SSH) login or the screen is locked. If a lookup fails, the request is refused.
-- **Lockout:** biometrics are locked for 5 minutes after 3 failures. Aborting a scan after a face was seen counts as a failure. The counter lives in `/run` and is reset by a reboot.
-- **Native KDE Frameworks 6 UI (`irhello-ui`):** Live flicker-free IR preview, landmark & alignment overlay, live `ΔIR`/sharpness/similarity telemetry, enrollment, tuning, and `pkexec`-backed PAM target toggles.
+- **4 SHA-256-Pinned ONNX Models:**
+  - **YuNet** (`face_detection_yunet_2023mar.onnx`, ~5.5 ms) — face detection + 5-point landmarks on both IR and RGB.
+  - **InsightFace ArcFace ResNet50** (`arcface_w600k_r50.onnx`, 512-d, ~43 ms) — identity matching (`match_threshold = 0.70`, PAM floor `0.60`) + cross-modal RGB↔IR binding.
+  - **MiniFASNet-V2** (`MiniFASNetV2.onnx`, ~4.3 ms) — neural presentation-attack detection on the `2.7×` RGB face crop to block printed photos, cutouts, and 2D screen replays.
+  - **OCEC-S** (`ocec_s.onnx`, ~0.7 ms batched) — neural open-eye detector on full-resolution normalized IR eye patches to reject sleeping/closed-eye unlocks in both daylight and darkness.
+- **Dual-Sensor Anti-Downgrade & Active-IR Liveness (`src/liveness.cpp`, `src/verifier.cpp`):**
+  - Pairs alternating IR-flood-ON and IR-flood-OFF frames (`ΔIR >= 25.0`, at most 2 frames apart) and subtracts ambient IR before recognition.
+  - Enforces Laplacian sharpness, eye & mouth local texture, lower/upper IR albedo occlusion guards, glossy-print specular limits, anti-shoulder-surfing (on both IR and RGB), same-landmark raw temporal MAD, and **3 consecutive** verified matching lit frames.
+  - **Anti-downgrade invariants:** strict RGB anti-spoofing is required by default (`allow_dark_ir_fallback = false`), because indoor LED lights emit almost no 850 nm IR (making a taped RGB lens in an LED-lit room indistinguishable from a pitch-black room); your laptop display backlight normally illuminates your face in dark rooms, and you fall back cleanly to password in pitch darkness. RGB `EBUSY` (e.g. during a video call) falls back to password with zero lockout penalty. Admins who explicitly opt into `allow_dark_ir_fallback = true` (or IR-only laptops via `pin-camera --ir-only`) use raised compensating thresholds (`sim >= 0.75`, `ΔIR >= 35.0`, `4` consecutive hits, and mandatory IR open-eye verification).
+  - **Cross-sensor binding:** verifies single-face RGB/IR geometry agreement plus cross-modal ArcFace similarity (`cosine(emb_ir, emb_rgb)`) on the confirming hit to defeat split-sensor spoofing.
+  - **Honest limit:** 2D dual-sensor IR+RGB still lacks 3D structured-light depth hardware (unlike Apple Face ID).
+- **Physical Camera Cover:** Detects when a mechanical bezel shutter blocks the IR sensor (6 consecutive pitch-black frames, ~0.45 s), asks you to open it, waits up to 5 s, and unlocks seamlessly when opened (zero lockout penalty).
+- **Dual Hardware Identity Pinning (`src/security.cpp`):** Verifies both opened camera fds via `/sys/dev/char/81:<minor>` to require `uvcvideo`, `removable = fixed`, matching USB `VID:PID`, `/dev/v4l/by-path/` nodes, and the **exact same physical USB parent device** for IR and companion RGB.
+- **TPM 2.0 Sealed Key & AES-256-GCM Encrypted Face Store (`v4-aes256gcm`):**
+  - Seals a 256-bit master key to your laptop's **TPM 2.0 + host key** (`systemd-creds --with-key=host+tpm2 --tpm2-pcrs=""`, falling back cleanly to `--with-key=host` on non-TPM machines) in `/etc/irhello/master.key.cred` (`0600`). No fragile PCR bindings, so Arch kernel/BIOS updates won't break enrollment.
+  - `irhellod.service` loads it into non-swappable RAMFS via `LoadCredentialEncrypted=` while keeping `/etc/irhello` read-only and never exposing `/dev/tpmrm0` (`systemd-analyze security`: `1.1 OK`).
+  - Every `/etc/irhello/users/<user>.faces` file is encrypted at rest with **HKDF-SHA256** (fresh per-write 128-bit salt + username domain info) and **AES-256-GCM** (`AAD = "v4-aes256gcm\nuser=<user>\n"`). `sudo irhello migrate-store` safely upgrades verified legacy `v3` stores and shreds plaintext `hmac.key`.
+- **Daemon + PAM module:** `pam_irhello.so` sends `VERIFY <user> <service>` to the socket-activated, sandboxed `irhellod` over `/run/irhello/auth.sock`. On miss, timeout, or error it returns `PAM_IGNORE` for clean password fallback.
+- **Local sessions only (`src/session_policy.c`):** PAM and daemon share one kernel-verified `sd-login` policy (`seat0`, non-remote). `sudo` and `polkit-1` are opt-in and additionally blocked during any remote session or while the screen is locked (`LockedHint` checked under a bounded 1.0 s non-blocking D-Bus deadline inside `irhellod`).
+- **Lockout:** Biometrics lock for 5 minutes after 3 failures. Aborting a scan after a face was seen counts as a failure.
+- **Native KDE Frameworks 6 UI (`irhello-ui`):** Live flicker-free IR preview, landmark & alignment overlay, live `ΔIR`/sharpness/eye-open/similarity telemetry, TPM 2.0 & store status, enrollment, tuning (`0.60–0.85`), and `pkexec`-backed PAM target toggles.
 
 ---
 
@@ -50,7 +59,7 @@ cd irhello/aur
 makepkg -si
 ```
 
-`makepkg -si` automatically installs dependencies (`onnxruntime-cpu`, `v4l-utils`, Qt6/KF6), downloads and SHA-256-verifies both ONNX models (YuNet + ArcFace ResNet50 512-d), builds the hardened binaries and `pam_irhello.so`, installs the **IR Hello** KDE app + icons, and generates `/etc/irhello/hmac.key`.
+`makepkg -si` automatically installs dependencies (`onnxruntime-cpu`, `v4l-utils`, Qt6/KF6), downloads and SHA-256-verifies all 4 ONNX models (YuNet, ArcFace ResNet50 512-d, MiniFASNet-V2, and OCEC-S), builds the hardened binaries and `pam_irhello.so`, installs the **IR Hello** KDE app + icons, pins your built-in IR + companion RGB cameras, and seals your TPM 2.0 / host master key (`/etc/irhello/master.key.cred`).
 
 To uninstall cleanly later (automatically disables PAM hooks before removal):
 ```bash
