@@ -792,9 +792,12 @@ void MainWindow::startCamera() {
     connect(worker_, &CameraWorker::frameReady, this, &MainWindow::onFrameReady);
     connect(worker_, &CameraWorker::statusError, this, &MainWindow::onCameraError);
     connect(worker_, &CameraWorker::coverClosedChanged, this, [this](bool closed) {
+        cover_closed_ = closed;
         if (closed) {
-            video_widget_->clearFeed(QStringLiteral("Camera cover appears closed\n(Slide shutter open for IR preview)"));
-            showBanner(QStringLiteral("Physical camera cover appears closed — PAM will fast-fail to password (~0.45s)."),
+            test_mode_active_ = false;
+            video_widget_->clearFeed(
+                QStringLiteral("Camera cover is closed\n\nSlide open the camera cover and try again"));
+            showBanner(QStringLiteral("Camera cover is closed — slide open the camera cover and try again."),
                        KMessageWidget::Warning);
         } else {
             banner_->animatedHide();
@@ -809,6 +812,7 @@ void MainWindow::startCamera() {
 }
 
 void MainWindow::stopCamera() {
+    cover_closed_ = false;
     if (!worker_) return;
     CameraWorker* w = worker_;
     worker_ = nullptr;
@@ -862,6 +866,11 @@ void MainWindow::onCameraError(const QString& msg) {
 }
 
 void MainWindow::onEnrollClicked() {
+    if (cover_closed_) {
+        showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                   KMessageWidget::Warning);
+        return;
+    }
     if (!worker_) startCamera();
     if (!worker_) return;
 
@@ -890,6 +899,11 @@ void MainWindow::onEnrollmentFinished(bool ok, const QString& msg) {
 }
 
 void MainWindow::onTestUnlockClicked() {
+    if (cover_closed_) {
+        showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                   KMessageWidget::Warning);
+        return;
+    }
     if (enrolled_.empty()) {
         showBanner(QStringLiteral("Enroll at least one face model before testing unlock."),
                    KMessageWidget::Warning);
@@ -1181,6 +1195,11 @@ void MainWindow::onDisableAllPam() {
 }
 
 void MainWindow::onEnrollSystemPam() {
+    if (cover_closed_) {
+        showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                   KMessageWidget::Warning);
+        return;
+    }
     const std::string cli_tool = find_installed_tool("irhello");
     if (cli_tool.empty()) return;
     const bool was_running = (worker_ != nullptr);
@@ -1208,6 +1227,9 @@ void MainWindow::onEnrollSystemPam() {
         showBanner(QStringLiteral("Enrolled HMAC-signed face model into /etc/irhello/users/%1.faces.")
                        .arg(QString::fromStdString(username_)),
                    KMessageWidget::Positive);
+    } else if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 3) {
+        showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                   KMessageWidget::Warning);
     } else {
         QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
         showBanner(err.isEmpty() ? QStringLiteral("System enrollment cancelled or failed.") : err,
@@ -1216,6 +1238,11 @@ void MainWindow::onEnrollSystemPam() {
 }
 
 void MainWindow::onQuickGuidedSetup() {
+    if (cover_closed_) {
+        showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                   KMessageWidget::Warning);
+        return;
+    }
     const std::string cli_tool = find_installed_tool("irhello");
     const std::string pam_tool = find_installed_tool("irhello-pam");
     if (cli_tool.empty() || pam_tool.empty()) return;
@@ -1260,6 +1287,9 @@ void MainWindow::onQuickGuidedSetup() {
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
         showBanner(QStringLiteral("Guided setup complete! IR Hello is active for sudo, KDE Lock Screen, and Polkit."),
                    KMessageWidget::Positive);
+    } else if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 3) {
+        showBanner(QStringLiteral("Camera cover is closed — open the camera cover and try again."),
+                   KMessageWidget::Warning);
     } else {
         QString out = QString::fromUtf8(proc.readAllStandardError()).trimmed();
         if (out.isEmpty()) out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();

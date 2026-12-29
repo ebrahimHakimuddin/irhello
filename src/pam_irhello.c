@@ -156,14 +156,20 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         return PAM_IGNORE;
     }
 
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        if (!quiet) {
-            pam_info(pamh, "irhello: Identity verified.");
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (code == 0) {
+            if (!quiet) {
+                pam_info(pamh, "irhello: Identity verified.");
+            }
+            return PAM_SUCCESS;
         }
-        return PAM_SUCCESS;
+        if (code == 3 && !quiet) {
+            pam_error(pamh, "irhello: Camera cover is closed — open the cover and try again.");
+        }
     }
 
-    // Always return PAM_IGNORE on failure/lockout/timeout so faillock isn't tripped
+    // Always return PAM_IGNORE on failure/cover-closed/lockout/timeout so faillock isn't tripped
     // and PAM cleanly falls through to password authentication.
     return PAM_IGNORE;
 }

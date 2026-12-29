@@ -153,6 +153,7 @@ private:
     CameraWorker* worker_ = nullptr;
     bool test_mode_active_ = false;
     int test_hits_ = 0;
+    bool cover_closed_ = false;
 
     // KDE & Qt widgets
     KTitleWidget* title_widget_ = nullptr;

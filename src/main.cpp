@@ -419,8 +419,8 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
     }
     if (cfg.check_privacy_shutter) {
         if (auto priv = cam.is_privacy_shutter_closed(); priv.has_value() && *priv) {
-            std::cerr << "Error: Camera privacy shutter is closed.\n";
-            return 1;
+            std::cerr << "Camera cover is closed — open the camera cover and try again.\n";
+            return 3;
         }
     }
     if (!cam.start_streaming(err)) {
@@ -434,6 +434,8 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
     std::vector<irhello::Embedding> collected;
     const auto deadline = Clock::now() + std::chrono::seconds(12);
     int frame_idx = 0;
+    int pitch_black_streak = 0;
+    bool saw_lit_frame = false;
     std::optional<irhello::Frame> last_dark;
     std::optional<std::vector<uint8_t>> prev_aligned;
 
@@ -445,6 +447,18 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
         }
         ++frame_idx;
         if (frame_idx <= cfg.warmup_frames) continue;
+
+        if (!saw_lit_frame && cfg.cover_closed_frames > 0 && frame_is_pitch_black_cover(f, cfg)) {
+            ++pitch_black_streak;
+            if (pitch_black_streak >= cfg.cover_closed_frames) {
+                cam.close();
+                std::cerr << "Camera cover is closed — open the camera cover and try again.\n";
+                return 3;
+            }
+        } else if (!frame_is_dark_ambient(f, cfg)) {
+            saw_lit_frame = true;
+            pitch_black_streak = 0;
+        }
 
         if (frame_is_dark_ambient(f, cfg)) {
             last_dark = std::move(f);
@@ -587,8 +601,14 @@ int run_verification(const irhello::Config& cfg, const std::string& argv0,
     }
     if (cfg.check_privacy_shutter) {
         if (auto priv = cam.is_privacy_shutter_closed(); priv.has_value() && *priv) {
-            if (verbose) std::cout << "Skipped: privacy shutter is closed.\n";
-            return 2;
+            if (verbose) {
+                std::cout << "Camera cover is closed — open the camera cover and try again.\n";
+            }
+            if (strict_pam) {
+                irhello::audit_log(LOG_INFO, "AUTH SKIPPED user=" + user +
+                                                 " reason=privacy_shutter_closed");
+            }
+            return 3;
         }
     }
     if (!cam.start_streaming(err)) {
@@ -635,15 +655,15 @@ int run_verification(const irhello::Config& cfg, const std::string& argv0,
                               Clock::now() - t0)
                               .count();
                 if (verbose) {
-                    std::cout << "Skipped (" << ms
-                              << " ms): physical camera cover appears closed (all IR frames pitch black).\n";
+                    std::cout << "Camera cover is closed — open the camera cover and try again ("
+                              << ms << " ms).\n";
                 }
                 if (strict_pam) {
                     irhello::audit_log(LOG_INFO,
                                        "AUTH SKIPPED user=" + user +
                                            " reason=camera_cover_closed ms=" + std::to_string(ms));
                 }
-                return 2;  // PAM_IGNORE -> instant password fallback, no lockout strike
+                return 3;  // Dedicated exit code 3 -> PAM tells user to open cover, then falls back to password
             }
         } else if (!frame_is_dark_ambient(f, cfg)) {
             saw_lit_frame = true;
