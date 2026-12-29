@@ -41,7 +41,7 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static int verify_local_logind_session(const char* user, const char* service) {
+static int verify_local_logind_session(pam_handle_t* pamh, const char* user, const char* service) {
     struct passwd pwd;
     struct passwd* res = NULL;
     char pbuf[1024];
@@ -50,7 +50,8 @@ static int verify_local_logind_session(const char* user, const char* service) {
     }
     const uid_t target_uid = pwd.pw_uid;
 
-    // 1. Check caller's own logind session via kernel cgroup (cannot be spoofed via env)
+    // 1. Caller is inside a logind session-*.scope (SSH logins, local VTs, display greeters).
+    //    SSH sessions ALWAYS land here and are strictly rejected because is_remote != 0 / no seat0.
     char* sess = NULL;
     if (sd_pid_get_session(getpid(), &sess) >= 0 && sess) {
         int is_remote = sd_session_is_remote(sess);
@@ -82,8 +83,34 @@ static int verify_local_logind_session(const char* user, const char* service) {
         return 0;
     }
 
-    // 2. System-service helper (e.g. polkit-agent-helper-1 in system.slice):
-    // Only permit for polkit-1 when target_uid holds the active local seat0 session.
+    // 2. Caller is inside systemd's per-user manager (user@<uid>.service), where modern
+    //    Wayland desktop sessions (KDE Plasma 6 kscreenlocker_greet, Konsole, etc.) run.
+    //    Enforce kernel cgroup owner_uid == target_uid AND that target_uid holds active local seat0.
+    uid_t owner_uid = (uid_t)-1;
+    if (sd_pid_get_owner_uid(getpid(), &owner_uid) >= 0) {
+        if (owner_uid != target_uid) {
+            return 0;
+        }
+        // For sudo from user@<uid>.service, also require an interactive TTY
+        if (service && strcmp(service, "sudo") == 0) {
+            const char* tty = NULL;
+            if (pam_get_item(pamh, PAM_TTY, (const void**)&tty) != PAM_SUCCESS ||
+                !tty || tty[0] == '\0') {
+                return 0;
+            }
+        }
+        char* active_sess = NULL;
+        uid_t active_uid = (uid_t)-1;
+        if (sd_seat_get_active("seat0", &active_sess, &active_uid) >= 0 && active_sess) {
+            int ok = (sd_session_is_remote(active_sess) == 0 && active_uid == target_uid);
+            free(active_sess);
+            return ok;
+        }
+        return 0;
+    }
+
+    // 3. System-service helper (e.g. polkit-agent-helper-1 in system.slice):
+    //    Only permit for polkit-1 when target_uid holds the active local seat0 session.
     if (service && strcmp(service, "polkit-1") == 0) {
         char* active_sess = NULL;
         uid_t active_uid = (uid_t)-1;
@@ -210,7 +237,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
     }
 
     // Kernel-verified logind session binding (immune to `env -u SSH_*` bypasses)
-    if (!verify_local_logind_session(user, service)) {
+    if (!verify_local_logind_session(pamh, user, service)) {
         return PAM_IGNORE;
     }
 
@@ -218,7 +245,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
     if (!no_consent && strcmp(service, "sudo") == 0) {
         char* resp = NULL;
         int prc = pam_prompt(pamh, PAM_PROMPT_ECHO_ON, &resp,
-                             "irhello: Press Enter to scan IR face (or Ctrl+C for password): ");
+                             "irhello: Press Enter to scan IR face (or 'p' + Enter for password): ");
         if (prc != PAM_SUCCESS) {
             if (resp) free(resp);
             return PAM_IGNORE;

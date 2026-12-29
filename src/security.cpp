@@ -287,7 +287,7 @@ bool verify_active_local_seat_user(uint32_t target_uid, bool allow_greeter_pid,
         std::free(active_sess);
 
         if (!is_remote && active_uid == static_cast<uid_t>(target_uid)) {
-            // Also verify caller itself (if in a session) is not a remote session
+            // Also verify caller itself via kernel cgroup (blocks remote/SSH or cross-user callers)
             if (caller_pid > 0) {
                 char* csess = nullptr;
                 if (sd_pid_get_session(static_cast<pid_t>(caller_pid), &csess) >= 0 && csess) {
@@ -296,9 +296,19 @@ bool verify_active_local_seat_user(uint32_t target_uid, bool allow_greeter_pid,
                     bool on_seat0 = (sd_session_get_seat(csess, &cseat) >= 0 && cseat &&
                                      std::string(cseat) == "seat0");
                     if (cseat) std::free(cseat);
+                    uid_t csess_uid = static_cast<uid_t>(-1);
+                    bool got_cuid = (sd_session_get_uid(csess, &csess_uid) >= 0);
                     std::free(csess);
-                    if (caller_remote || !on_seat0) {
-                        err = "caller session is remote or not on seat0";
+                    if (caller_remote || !on_seat0 ||
+                        (got_cuid && csess_uid != static_cast<uid_t>(target_uid))) {
+                        err = "caller session is remote, not on seat0, or belongs to another user";
+                        return false;
+                    }
+                } else {
+                    uid_t cowner = static_cast<uid_t>(-1);
+                    if (sd_pid_get_owner_uid(static_cast<pid_t>(caller_pid), &cowner) >= 0 &&
+                        cowner != static_cast<uid_t>(target_uid)) {
+                        err = "caller user-slice belongs to another user";
                         return false;
                     }
                 }

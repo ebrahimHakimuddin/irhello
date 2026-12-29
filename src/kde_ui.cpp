@@ -1072,6 +1072,8 @@ void MainWindow::onRemoveSelected() {
 
     const std::string cli_tool = find_installed_tool("irhello");
     if (!cli_tool.empty() && fs::exists("/run/irhello/auth.sock")) {
+        const bool was_running = (worker_ != nullptr);
+        stopCamera();
         QProcess proc;
         proc.start(QStringLiteral("pkexec"),
                    {QString::fromStdString(cli_tool),
@@ -1079,6 +1081,7 @@ void MainWindow::onRemoveSelected() {
                     QStringLiteral("--user"), QString::fromStdString(username_),
                     QString::number(id)});
         proc.waitForFinished(60000);
+        if (was_running) startCamera();
         reloadEnrolledList();
         refreshSystemStatus();
         if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
@@ -1113,6 +1116,8 @@ void MainWindow::onClearAll() {
 
     const std::string cli_tool = find_installed_tool("irhello");
     if (!cli_tool.empty() && fs::exists("/run/irhello/auth.sock")) {
+        const bool was_running = (worker_ != nullptr);
+        stopCamera();
         QProcess proc;
         proc.start(QStringLiteral("pkexec"),
                    {QString::fromStdString(cli_tool),
@@ -1120,6 +1125,7 @@ void MainWindow::onClearAll() {
                     QStringLiteral("--user"), QString::fromStdString(username_),
                     QStringLiteral("all")});
         proc.waitForFinished(60000);
+        if (was_running) startCamera();
         reloadEnrolledList();
         refreshSystemStatus();
         if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
@@ -1211,6 +1217,8 @@ void MainWindow::onSaveConfig() {
         << "skip_ssh = " << (cfg_.skip_ssh ? "true" : "false") << "\n";
 
     if (sys_installed && geteuid() != 0 && config_path_.empty()) {
+        const bool was_running = (worker_ != nullptr);
+        stopCamera();
         const std::string cli_tool = find_installed_tool("irhello");
         QProcess proc;
         proc.start(QStringLiteral("pkexec"),
@@ -1221,6 +1229,7 @@ void MainWindow::onSaveConfig() {
             proc.closeWriteChannel();
             proc.waitForFinished(60000);
         }
+        if (was_running) startCamera();
         if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
             showBanner(QStringLiteral("Saved validated system configuration to /etc/irhello/config.ini."),
                        KMessageWidget::Positive);
@@ -1354,6 +1363,9 @@ void MainWindow::onApplyPamTargets() {
     const QString en_csv = enable_list.isEmpty() ? QStringLiteral("none") : enable_list.join(',');
     const QString dis_csv = disable_list.isEmpty() ? QStringLiteral("none") : disable_list.join(',');
 
+    const bool was_running = (worker_ != nullptr);
+    stopCamera();
+
     QProcess proc;
     proc.start(QStringLiteral("pkexec"),
                {QString::fromStdString(pam_tool), QStringLiteral("sync"),
@@ -1361,6 +1373,7 @@ void MainWindow::onApplyPamTargets() {
                 QStringLiteral("--disable"), dis_csv});
     proc.waitForFinished(60000);
 
+    if (was_running) startCamera();
     refreshSystemStatus();
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
         showBanner(QStringLiteral("Updated PAM targets successfully (backups saved in /etc/irhello/pam-backups)."),
@@ -1375,11 +1388,14 @@ void MainWindow::onApplyPamTargets() {
 void MainWindow::onDisableAllPam() {
     const std::string pam_tool = find_installed_tool("irhello-pam");
     if (pam_tool.empty()) return;
+    const bool was_running = (worker_ != nullptr);
+    stopCamera();
     QProcess proc;
     proc.start(QStringLiteral("pkexec"),
                {QString::fromStdString(pam_tool),
                 QStringLiteral("disable"), QStringLiteral("all")});
     proc.waitForFinished(60000);
+    if (was_running) startCamera();
     refreshSystemStatus();
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
         showBanner(QStringLiteral("Disabled IR Hello on all PAM services (clean password-only rollback)."),
