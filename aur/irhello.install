@@ -1,0 +1,34 @@
+post_install() {
+    install -o root -g root -dm755 /etc/irhello
+    install -o root -g root -dm700 /etc/irhello/users
+    if [ ! -f /etc/irhello/hmac.key ]; then
+        umask 077
+        head -c 32 /dev/urandom > /etc/irhello/hmac.key
+        chown root:root /etc/irhello/hmac.key
+        chmod 600 /etc/irhello/hmac.key
+    fi
+
+    cat <<'EOF'
+==> irhello installed!
+==> NOTE: This software is 100% AI-generated with NO guarantees on other hardware.
+==>       Tested on: HP ZBook Power 16 G11 A (Quanta HP 5MP/IR Camera 0408:546a,
+==>       Arch Linux, KDE Plasma 6 Wayland).
+==>
+==> Next steps:
+==>   1. Test your IR camera:     irhello probe
+==>   2. Run guided PAM wizard:   sudo irhello-pam wizard
+==>      (or launch 'IR Hello' / irhello-ui for live KDE preview & PAM toggles)
+==>   3. Always keep a working terminal open while testing PAM changes.
+==>      Emergency rollback:      sudo irhello-pam disable all
+EOF
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    if [ -x /usr/bin/irhello-pam ]; then
+        /usr/bin/irhello-pam disable all >/dev/null 2>&1 || true
+    fi
+}

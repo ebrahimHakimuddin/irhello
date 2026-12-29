@@ -1,0 +1,83 @@
+# Maintainer: Ebrahim Tayabali <ebrahimhakimuddin@gmail.com>
+# Notice: 100% AI-generated software — no guarantees on other machines.
+# Tested on: HP ZBook Power 16 inch G11 A (Quanta HP IR Camera 0408:546a), Arch Linux, KDE Plasma 6.
+
+pkgname=irhello
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Native C++20 active-IR face authentication with KDE Plasma 6 UI (100% AI-generated, no guarantees)"
+arch=('x86_64')
+url="https://github.com/ebrahimHakimuddin/irhello"
+license=('MIT')
+depends=(
+    'glibc'
+    'gcc-libs'
+    'pam'
+    'openssl'
+    'onnxruntime-cpu'
+    'v4l-utils'
+    'bash'
+)
+makedepends=(
+    'gcc'
+    'make'
+    'pkgconf'
+    'python'
+    'qt6-base'
+    'kxmlgui'
+    'kwidgetsaddons'
+    'kcoreaddons'
+    'kiconthemes'
+    'ki18n'
+)
+optdepends=(
+    'qt6-base: native KDE Plasma 6 preview and configuration UI (irhello-ui)'
+    'kxmlgui: KDE Plasma 6 UI (irhello-ui)'
+    'kwidgetsaddons: KDE Plasma 6 UI (irhello-ui)'
+    'kcoreaddons: KDE Plasma 6 UI (irhello-ui)'
+    'kiconthemes: KDE Plasma 6 UI (irhello-ui)'
+    'ki18n: KDE Plasma 6 UI (irhello-ui)'
+    'polkit: GUI enrollment and PAM toggling via pkexec in irhello-ui'
+    'sdl2: optional lightweight SDL2 live IR preview'
+)
+backup=('etc/irhello/config.ini')
+install=irhello.install
+source=(
+    "${pkgname}-${pkgver}.tar.gz::https://github.com/ebrahimHakimuddin/irhello/archive/refs/tags/v${pkgver}.tar.gz"
+    "face_detection_yunet_2023mar.onnx::https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+    "buffalo_l.zip::https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+)
+noextract=('face_detection_yunet_2023mar.onnx' 'buffalo_l.zip')
+sha256sums=(
+    'SKIP'
+    '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'
+    'SKIP'
+)
+
+prepare() {
+    cd "$srcdir"
+    python3 -c '
+import zipfile
+with zipfile.ZipFile("buffalo_l.zip") as z:
+    for name in z.namelist():
+        if name.endswith("w600k_r50.onnx"):
+            with z.open(name) as src, open("arcface_w600k_r50.onnx", "wb") as dst:
+                dst.write(src.read())
+            break
+'
+    echo "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43  arcface_w600k_r50.onnx" | sha256sum -c -
+}
+
+build() {
+    cd "$srcdir/${pkgname}-${pkgver}"
+    make USE_SYSTEM_ORT=1 PREFIX=/usr -j"$(nproc)"
+}
+
+package() {
+    cd "$srcdir/${pkgname}-${pkgver}"
+    make USE_SYSTEM_ORT=1 PREFIX=/usr DESTDIR="$pkgdir" install
+    install -Dm644 "$srcdir/face_detection_yunet_2023mar.onnx" \
+        "$pkgdir/usr/share/irhello/models/face_detection_yunet_2023mar.onnx"
+    install -Dm644 "$srcdir/arcface_w600k_r50.onnx" \
+        "$pkgdir/usr/share/irhello/models/arcface_w600k_r50.onnx"
+}
