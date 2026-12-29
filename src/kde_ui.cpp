@@ -1073,15 +1073,16 @@ void MainWindow::refreshSystemStatus() {
                                .arg(QString::fromStdString(cfg_.pinned_usb_vid))
                                .arg(QString::fromStdString(cfg_.pinned_usb_pid))
                          : QStringLiteral("uvcvideo (anti-loopback)");
+    bool sock_ok = fs::exists("/run/irhello/auth.sock");
     QString html = QStringLiteral(
                        "<table cellspacing='4'>"
                        "<tr><td><b>User:</b></td><td>%1</td></tr>"
                        "<tr><td><b>Hardware Pin:</b></td><td><code>%2</code></td></tr>"
                        "<tr><td><b>Active Liveness:</b></td><td>IR Pulse Delta + Ambient Sub + Sharpness + Anti-Replay</td></tr>"
                        "<tr><td><b>Model SHA-256:</b></td><td>%3</td></tr>"
-                       "<tr><td><b>Face Store:</b></td><td><code>%4</code> (%5 HMAC-signed)</td></tr>"
+                       "<tr><td><b>Face Store:</b></td><td><code>%4</code> (%5 local)</td></tr>"
                        "<tr><td><b>Lockout:</b></td><td>%6 (max %7 fails / %8s)</td></tr>"
-                       "<tr><td><b>PAM Module:</b></td><td>%9</td></tr>"
+                       "<tr><td><b>PAM &amp; Daemon:</b></td><td>%9 · %10</td></tr>"
                        "</table>")
                        .arg(QString::fromStdString(username_))
                        .arg(hw_pin)
@@ -1093,8 +1094,10 @@ void MainWindow::refreshSystemStatus() {
                                       : QStringLiteral("Active / Unlocked"))
                        .arg(cfg_.max_failures)
                        .arg(cfg_.lockout_seconds)
-                       .arg(pam_ok ? QStringLiteral("Installed (/usr/lib/security/pam_irhello.so)")
-                                   : QStringLiteral("Not installed yet"));
+                       .arg(pam_ok ? QStringLiteral("pam_irhello.so OK")
+                                   : QStringLiteral("not installed"))
+                       .arg(sock_ok ? QStringLiteral("irhellod socket ACTIVE")
+                                    : QStringLiteral("irhellod.socket inactive"));
     system_status_label_->setText(html);
     refreshPamCheckboxes();
 }

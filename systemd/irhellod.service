@@ -1,0 +1,23 @@
+[Unit]
+Description=IR Hello Biometric Authentication Daemon
+Requires=irhellod.socket
+After=irhellod.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/irhellod
+User=root
+Group=root
+RuntimeDirectory=irhello
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectSystem=strict
+ReadOnlyPaths=/etc/irhello /usr/share/irhello
+ReadWritePaths=/run/irhello
+RestrictAddressFamilies=AF_UNIX

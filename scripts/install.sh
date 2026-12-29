@@ -19,8 +19,17 @@ if readelf -d "$ROOT_DIR/build/irhello-system" | grep -q '/home/'; then
     exit 1
 fi
 
-echo "Installing hardened irhello binary -> /usr/local/bin/irhello"
+echo "Installing hardened irhello & irhellod binaries -> /usr/local/bin/"
 install -o root -g root -Dm755 "$ROOT_DIR/build/irhello-system" /usr/local/bin/irhello
+install -o root -g root -Dm755 "$ROOT_DIR/build/irhellod-system" /usr/local/bin/irhellod
+
+echo "Installing systemd socket activation units -> /usr/lib/systemd/system/"
+install -o root -g root -Dm644 "$ROOT_DIR/systemd/irhellod.socket" /usr/lib/systemd/system/irhellod.socket
+sed 's|/usr/bin/irhellod|/usr/local/bin/irhellod|g' "$ROOT_DIR/systemd/irhellod.service" > /tmp/irhellod.service.inst
+install -o root -g root -Dm644 /tmp/irhellod.service.inst /usr/lib/systemd/system/irhellod.service
+rm -f /tmp/irhellod.service.inst
+systemctl daemon-reload
+systemctl enable --now irhellod.socket
 
 echo "Installing safe PAM setup helper -> /usr/local/bin/irhello-pam"
 install -o root -g root -Dm755 "$ROOT_DIR/scripts/pam-setup.sh" /usr/local/bin/irhello-pam

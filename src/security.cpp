@@ -263,7 +263,7 @@ LockoutStatus check_lockout(const std::string& username, int max_failures,
     LockoutStatus st;
     if (max_failures <= 0 || lockout_seconds <= 0) return st;
 
-    fs::path p = fs::path("/run/irhello") / ("lockout_" + sanitize_user(username));
+    fs::path p = fs::path("/run/irhello/lockout") / ("lockout_" + sanitize_user(username));
     std::ifstream in(p);
     if (!in.is_open()) return st;
 
@@ -289,10 +289,11 @@ void record_auth_failure(const std::string& username, int max_failures,
     if (geteuid() != 0 || max_failures <= 0 || lockout_seconds <= 0) return;
 
     std::error_code ec;
-    fs::create_directories("/run/irhello", ec);
-    ::chmod("/run/irhello", 0700);
+    fs::create_directories("/run/irhello/lockout", ec);
+    ::chmod("/run/irhello", 0755);
+    ::chmod("/run/irhello/lockout", 0700);
 
-    fs::path p = fs::path("/run/irhello") / ("lockout_" + sanitize_user(username));
+    fs::path p = fs::path("/run/irhello/lockout") / ("lockout_" + sanitize_user(username));
     int fails = 0;
     long long last_ts = 0;
     long long now = static_cast<long long>(std::time(nullptr));
@@ -318,7 +319,7 @@ void record_auth_failure(const std::string& username, int max_failures,
 void clear_lockout(const std::string& username) {
     if (geteuid() != 0) return;
     std::error_code ec;
-    fs::remove(fs::path("/run/irhello") / ("lockout_" + sanitize_user(username)), ec);
+    fs::remove(fs::path("/run/irhello/lockout") / ("lockout_" + sanitize_user(username)), ec);
 }
 
 void audit_log(int priority, const std::string& message) {

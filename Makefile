@@ -39,13 +39,14 @@ KF6_INC     := -I/usr/include/KF6/KWidgetsAddons -I/usr/include/KF6/KCoreAddons 
 KF6_LIBS    := -lKF6XmlGui -lKF6WidgetsAddons -lKF6CoreAddons -lKF6IconThemes -lKF6I18n
 HAS_KDE_UI  := $(if $(and $(QT6_MOC),$(QT6_LIBS),$(wildcard /usr/include/KF6/KXmlGui/KMainWindow)),1,)
 
-CORE_SRCS := src/security.cpp src/config.cpp src/camera.cpp src/face_engine.cpp src/liveness.cpp src/store.cpp
-CORE_OBJS := $(CORE_SRCS:src/%.cpp=build/%.o)
-CLI_OBJS  := $(CORE_OBJS) build/main.o
+CORE_SRCS   := src/security.cpp src/config.cpp src/camera.cpp src/face_engine.cpp src/liveness.cpp src/store.cpp src/verifier.cpp
+CORE_OBJS   := $(CORE_SRCS:src/%.cpp=build/%.o)
+CLI_OBJS    := $(CORE_OBJS) build/main.o
+DAEMON_OBJS := $(CORE_OBJS) build/daemon.o
 
 .PHONY: all clean install
 
-all: build/irhello build/irhello-system build/pam_irhello.so \
+all: build/irhello build/irhello-system build/irhellod build/irhellod-system build/pam_irhello.so \
      $(if $(SDL2_LIBS),build/irhello-preview) \
      $(if $(HAS_KDE_UI),build/irhello-ui build/irhello-ui-system)
 
@@ -62,6 +63,12 @@ build/irhello: $(CLI_OBJS)
 # Hardened system binary (zero user-writable RPATH)
 build/irhello-system: $(CLI_OBJS)
 	$(CXX) $(CXXFLAGS) -pie $(CLI_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
+
+build/irhellod: $(DAEMON_OBJS)
+	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_DEV) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
+
+build/irhellod-system: $(DAEMON_OBJS)
+	$(CXX) $(CXXFLAGS) -pie $(DAEMON_OBJS) $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(HARDEN_L) -o $@
 
 build/preview.o: src/preview.cpp | build
 	$(CXX) $(CXXFLAGS) -fPIC $(ORT_INC) $(SDL2_CFLAGS) -c $< -o $@
@@ -85,12 +92,16 @@ build/irhello-ui-system: $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o
 	$(CXX) $(CXXFLAGS) -pie $(CORE_OBJS) build/kde_ui.o build/moc_kde_ui.o $(ORT_LIB_SYS) -lonnxruntime $(CRYPTO_LIBS) $(KF6_LIBS) $(QT6_LIBS) $(HARDEN_L) -o $@
 
 build/pam_irhello.so: src/pam_irhello.c | build
-	$(CC) $(CFLAGS) -DIRHELLO_BIN='"$(PREFIX)/bin/irhello"' -shared $< -lpam $(HARDEN_L) -o $@
+	$(CC) $(CFLAGS) -shared $< -lpam $(HARDEN_L) -o $@
 
 install: all
 	install -Dm755 build/irhello-system "$(DESTDIR)$(PREFIX)/bin/irhello"
+	install -Dm755 build/irhellod-system "$(DESTDIR)$(PREFIX)/bin/irhellod"
 	install -Dm755 scripts/pam-setup.sh "$(DESTDIR)$(PREFIX)/bin/irhello-pam"
 	install -Dm755 build/pam_irhello.so "$(DESTDIR)/usr/lib/security/pam_irhello.so"
+	install -Dm644 systemd/irhellod.socket "$(DESTDIR)/usr/lib/systemd/system/irhellod.socket"
+	sed "s|/usr/bin/irhellod|$(PREFIX)/bin/irhellod|g" systemd/irhellod.service > build/irhellod.service.inst
+	install -Dm644 build/irhellod.service.inst "$(DESTDIR)/usr/lib/systemd/system/irhellod.service"
 	install -Dm644 config.ini "$(DESTDIR)/etc/irhello/config.ini"
 	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/irhello/LICENSE"
 	if [ -x build/irhello-ui-system ]; then \

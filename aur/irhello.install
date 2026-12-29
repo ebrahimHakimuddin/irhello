@@ -8,27 +8,37 @@ post_install() {
         chmod 600 /etc/irhello/hmac.key
     fi
 
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now irhellod.socket >/dev/null 2>&1 || true
+    fi
+
     cat <<'EOF'
-==> irhello installed!
+==> irhello installed (irhellod.socket enabled for sudo, KDE lock screen & Polkit)!
 ==> NOTE: This software is 100% AI-generated with NO guarantees on other hardware.
 ==>       Tested on: HP ZBook Power 16 G11 A (Quanta HP 5MP/IR Camera 0408:546a,
 ==>       Arch Linux, KDE Plasma 6 Wayland).
 ==>
 ==> Next steps:
-==>   1. Test your IR camera:     irhello probe
-==>   2. Run guided PAM wizard:   sudo irhello-pam wizard
-==>      (or launch 'IR Hello' / irhello-ui for live KDE preview & PAM toggles)
-==>   3. Always keep a working terminal open while testing PAM changes.
-==>      Emergency rollback:      sudo irhello-pam disable all
+==>   1. Open 'IR Hello' (irhello-ui) -> System & PAM -> One-Click Guided Setup
+==>      (or in terminal: sudo irhello-pam wizard)
+==>   2. Always keep a working terminal open while testing PAM changes.
+==>      Emergency rollback: sudo irhello-pam disable all
 EOF
 }
 
 post_upgrade() {
     post_install
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl try-restart irhellod.service >/dev/null 2>&1 || true
+    fi
 }
 
 pre_remove() {
     if [ -x /usr/bin/irhello-pam ]; then
         /usr/bin/irhello-pam disable all >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now irhellod.socket irhellod.service >/dev/null 2>&1 || true
     fi
 }

@@ -80,6 +80,11 @@ cmd_status() {
     else
         echo "CLI binary:  NOT installed"
     fi
+    if [[ -S /run/irhello/auth.sock ]]; then
+        echo "Auth socket: ACTIVE (/run/irhello/auth.sock via irhellod.socket)"
+    else
+        echo "Auth socket: INACTIVE (enable with: sudo systemctl enable --now irhellod.socket)"
+    fi
     echo ""
     printf "  %-13s %-10s %s\n" "TARGET" "STATUS" "DESCRIPTION"
     printf "  %-13s %-10s %s\n" "------" "------" "-----------"
@@ -104,6 +109,11 @@ preflight_enable() {
     if [[ ! -f /etc/irhello/config.ini || ! -f /etc/irhello/hmac.key ]]; then
         echo "Error: /etc/irhello/config.ini or hmac.key missing. Re-run 'sudo ./scripts/install.sh'." >&2
         exit 1
+    fi
+    if [[ -f /usr/lib/systemd/system/irhellod.socket ]] && ! systemctl is-active --quiet irhellod.socket; then
+        echo "Enabling irhellod.socket for sandbox-safe PAM auth (sudo, polkit, KDE lock screen)..."
+        systemctl daemon-reload
+        systemctl enable --now irhellod.socket
     fi
     local user="${SUDO_USER:-${PKEXEC_UID:+$(id -nu "$PKEXEC_UID" 2>/dev/null || true)}}"
     if [[ -n "$user" && ! -f "/etc/irhello/users/${user}.faces" ]]; then

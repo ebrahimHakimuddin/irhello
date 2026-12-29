@@ -1,31 +1,22 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
-#include <fcntl.h>
+#include <poll.h>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
-#ifndef IRHELLO_BIN
-#define IRHELLO_BIN "/usr/bin/irhello"
+#ifndef IRHELLO_SOCKET_PATH
+#define IRHELLO_SOCKET_PATH "/run/irhello/auth.sock"
 #endif
 
-#ifndef IRHELLO_BIN_FALLBACK
-#define IRHELLO_BIN_FALLBACK "/usr/local/bin/irhello"
-#endif
-
-#ifndef IRHELLO_USERS_DIR
-#define IRHELLO_USERS_DIR "/etc/irhello/users"
-#endif
-
-#define HARD_TIMEOUT_MS 5000
+#define HARD_TIMEOUT_MS 6000
 
 static int is_valid_username(const char* u) {
     if (!u || !*u) return 0;
@@ -47,17 +38,27 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static int verify_root_file(const char* path, int require_private) {
-    struct stat st;
-    if (lstat(path, &st) != 0) return 0;
-    if (!S_ISREG(st.st_mode)) return 0;
-    if (st.st_uid != 0) return 0;
-    if (require_private) {
-        if ((st.st_mode & 0077) != 0) return 0;
-    } else {
-        if ((st.st_mode & 0022) != 0) return 0;
+static int read_line_timeout(int fd, char* buf, size_t cap, long long deadline_ms) {
+    size_t idx = 0;
+    while (idx + 1 < cap) {
+        long long rem = deadline_ms - now_ms();
+        if (rem <= 0) return -1;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr <= 0) return -1;
+        char c = 0;
+        ssize_t n = recv(fd, &c, 1, 0);
+        if (n <= 0) break;
+        if (c == '\n') {
+            buf[idx] = '\0';
+            return (int)idx;
+        }
+        if (c != '\r') buf[idx++] = c;
     }
-    return 1;
+    buf[idx] = '\0';
+    return idx > 0 ? (int)idx : -1;
 }
 
 PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, const char** argv) {
@@ -68,7 +69,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         if (strcmp(argv[i], "quiet") == 0) quiet = 1;
     }
 
-    // Never attempt IR face unlock over SSH / remote sessions
+    // Never attempt IR face unlock over SSH / remote hosts
     const char* rhost = NULL;
     if (pam_get_item(pamh, PAM_RHOST, (const void**)&rhost) == PAM_SUCCESS &&
         rhost && rhost[0] != '\0') {
@@ -83,93 +84,69 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         return PAM_IGNORE;
     }
 
-    // Verify helper binary and enrolled user store are root-owned and tamper-safe
-    const char* helper_bin = NULL;
-    if (verify_root_file(IRHELLO_BIN, 0) && access(IRHELLO_BIN, X_OK) == 0) {
-        helper_bin = IRHELLO_BIN;
-    } else if (verify_root_file(IRHELLO_BIN_FALLBACK, 0) &&
-               access(IRHELLO_BIN_FALLBACK, X_OK) == 0) {
-        helper_bin = IRHELLO_BIN_FALLBACK;
-    } else {
-        return PAM_IGNORE;
-    }
-    char faces_path[256];
-    int n = snprintf(faces_path, sizeof(faces_path), "%s/%s.faces", IRHELLO_USERS_DIR, user);
-    if (n <= 0 || (size_t)n >= sizeof(faces_path) || !verify_root_file(faces_path, 1)) {
+    // Connect to root irhellod over AF_UNIX (works inside polkit sandbox & non-root kscreenlocker)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
         return PAM_IGNORE;
     }
 
-    if (!quiet) {
-        pam_info(pamh, "irhello: Verifying live IR face...");
-    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, IRHELLO_SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    pid_t pid = fork();
-    if (pid < 0) {
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
         return PAM_IGNORE;
     }
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
 
-        // Execute verify-pam with a strictly sanitized environment (no LD_PRELOAD, IRHELLO_*, HOME)
-        char* const args[] = {
-            (char*)helper_bin,
-            (char*)"verify-pam",
-            (char*)"--user",
-            (char*)user,
-            NULL,
-        };
-        char* const clean_env[] = {
-            (char*)"PATH=/usr/local/bin:/usr/bin:/bin",
-            (char*)"LC_ALL=C",
-            NULL,
-        };
-        execve(helper_bin, args, clean_env);
-        _exit(2);
+    char req[128];
+    int rn = snprintf(req, sizeof(req), "VERIFY %s\n", user);
+    if (rn <= 0 || (size_t)rn >= sizeof(req)) {
+        close(fd);
+        return PAM_IGNORE;
+    }
+    if (send(fd, req, (size_t)rn, MSG_NOSIGNAL) != rn) {
+        close(fd);
+        return PAM_IGNORE;
     }
 
-    // Hard watchdog wait loop so a hardware/driver hiccup can never hang login or sudo
     const long long deadline = now_ms() + HARD_TIMEOUT_MS;
-    int status = 0;
-    int reaped = 0;
-    while (now_ms() < deadline) {
-        pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) {
-            reaped = 1;
-            break;
+    char resp[128];
+    while (read_line_timeout(fd, resp, sizeof(resp), deadline) > 0) {
+        if (strcmp(resp, "SCANNING") == 0) {
+            if (!quiet) {
+                pam_info(pamh, "irhello: Verifying live IR face...");
+            }
+            continue;
         }
-        if (r < 0 && errno != EINTR) {
-            break;
-        }
-        struct timespec sl = {0, 20 * 1000 * 1000};  // 20 ms
-        nanosleep(&sl, NULL);
-    }
-
-    if (!reaped) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        return PAM_IGNORE;
-    }
-
-    if (WIFEXITED(status)) {
-        int code = WEXITSTATUS(status);
-        if (code == 0) {
+        if (strcmp(resp, "OK") == 0) {
+            close(fd);
             if (!quiet) {
                 pam_info(pamh, "irhello: Identity verified.");
             }
             return PAM_SUCCESS;
         }
-        if (code == 3 && !quiet) {
-            pam_error(pamh, "irhello: Camera cover is closed — open the cover and try again.");
+        if (strcmp(resp, "COVER_CLOSED") == 0) {
+            close(fd);
+            if (!quiet) {
+                pam_error(pamh, "irhello: Camera cover is closed — open the cover and try again.");
+            }
+            return PAM_IGNORE;
         }
+        if (strncmp(resp, "LOCKED", 6) == 0) {
+            close(fd);
+            if (!quiet) {
+                pam_error(pamh, "irhello: Biometric auth temporarily locked — enter password.");
+            }
+            return PAM_IGNORE;
+        }
+        // NO_MATCH or SKIP
+        break;
     }
 
-    // Always return PAM_IGNORE on failure/cover-closed/lockout/timeout so faillock isn't tripped
+    close(fd);
+    // Always return PAM_IGNORE on miss/timeout/cover-closed so faillock never trips
     // and PAM cleanly falls through to password authentication.
     return PAM_IGNORE;
 }

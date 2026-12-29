@@ -22,6 +22,7 @@
 #include "liveness.hpp"
 #include "security.hpp"
 #include "store.hpp"
+#include "verifier.hpp"
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -39,32 +40,6 @@ std::string current_username() {
         if (*user) return user;
     }
     return "root";
-}
-
-bool frame_is_usable(const irhello::Frame& f, const irhello::Config& cfg) {
-    return f.stats.mean >= cfg.min_frame_mean &&
-           f.stats.mean <= cfg.max_frame_mean &&
-           f.stats.stdev >= cfg.min_frame_stdev;
-}
-
-bool frame_is_dark_ambient(const irhello::Frame& f, const irhello::Config& cfg) {
-    return f.stats.mean <= cfg.dark_frame_max_mean;
-}
-
-bool frame_is_pitch_black_cover(const irhello::Frame& f, const irhello::Config& cfg) {
-    return f.stats.mean <= cfg.cover_closed_max_mean &&
-           f.stats.max_val <= cfg.cover_closed_max_pixel &&
-           f.stats.stdev <= 3.0;
-}
-
-const irhello::FaceDetection* pick_best_face(
-    const std::vector<irhello::FaceDetection>& faces) {
-    if (faces.empty()) return nullptr;
-    return &(*std::max_element(
-        faces.begin(), faces.end(),
-        [](const irhello::FaceDetection& a, const irhello::FaceDetection& b) {
-            return (a.w * a.h * a.score) < (b.w * b.h * b.score);
-        }));
 }
 
 std::string fourcc_str(uint32_t f) {
@@ -163,6 +138,10 @@ int cmd_status(const irhello::Config& cfg, const std::string& argv0, const std::
               << "\n";
     std::cout << "PAM module:       "
               << (fs::exists("/usr/lib/security/pam_irhello.so") ? "installed" : "not installed")
+              << "\n";
+    std::cout << "Auth daemon sock: "
+              << (fs::exists("/run/irhello/auth.sock") ? "ACTIVE (/run/irhello/auth.sock)"
+                                                       : "INACTIVE (enable irhellod.socket)")
               << "\n";
     return 0;
 }
@@ -540,282 +519,15 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
 int run_verification(const irhello::Config& cfg, const std::string& argv0,
                      const std::string& user, bool verbose, bool strict_pam,
                      const std::string& save_debug_prefix) {
-    if (strict_pam && cfg.skip_ssh && irhello::IrCamera::is_ssh_session()) {
-        return 2;
+    auto res = irhello::run_ir_verification(cfg, argv0, user, verbose, strict_pam, save_debug_prefix);
+    switch (res.status) {
+        case irhello::VerifyStatus::Success: return 0;
+        case irhello::VerifyStatus::NoMatch: return 1;
+        case irhello::VerifyStatus::CoverClosed: return 3;
+        case irhello::VerifyStatus::Skip:
+        case irhello::VerifyStatus::LockedOut: return 2;
     }
-    if (cfg.check_lid_state && irhello::IrCamera::is_lid_closed()) {
-        if (verbose) std::cout << "Skipped: laptop lid is closed.\n";
-        return 2;
-    }
-
-    // Check rate-limiting / lockout
-    auto lo = irhello::check_lockout(user, cfg.max_failures, cfg.lockout_seconds);
-    if (lo.locked) {
-        if (verbose) {
-            std::cout << "LOCKED OUT: too many failed biometric attempts ("
-                      << lo.retry_after_sec << "s remaining — use password).\n";
-        }
-        if (strict_pam) {
-            irhello::audit_log(LOG_WARNING,
-                               "Biometric auth blocked by lockout for user '" + user +
-                                   "' (" + std::to_string(lo.retry_after_sec) + "s left)");
-        }
-        return 2;
-    }
-
-    irhello::FaceStore store(cfg.resolve_store_dir(), cfg.resolve_hmac_key_path());
-    std::vector<irhello::StoredFace> enrolled;
-    std::string err;
-    if (!store.load_user_checked(user, strict_pam, enrolled, err)) {
-        if (verbose) std::cerr << "Store security error: " << err << "\n";
-        if (strict_pam) {
-            irhello::audit_log(LOG_CRIT, "PAM verify aborted for '" + user + "': " + err);
-        }
-        return 2;
-    }
-    if (enrolled.empty()) {
-        if (verbose) {
-            std::cout << "No enrolled faces for '" << user << "' in "
-                      << cfg.resolve_store_dir() << ". Run 'irhello enroll' first.\n";
-        }
-        return 2;
-    }
-
-    const auto t0 = Clock::now();
-    irhello::FaceEngine engine;
-    if (!engine.init(cfg.resolve_models_dir(argv0), cfg.num_threads, err, true)) {
-        if (verbose) std::cerr << "Engine security error: " << err << "\n";
-        if (strict_pam) {
-            irhello::audit_log(LOG_CRIT, "Model integrity check failed: " + err);
-        }
-        return 2;
-    }
-
-    irhello::IrCamera cam;
-    if (!cam.open(cfg, err)) {
-        if (verbose) std::cerr << "Camera error: " << err << "\n";
-        if (strict_pam) {
-            irhello::audit_log(LOG_WARNING, "Camera verification/open failed: " + err);
-        }
-        return 2;
-    }
-    if (cfg.check_privacy_shutter) {
-        if (auto priv = cam.is_privacy_shutter_closed(); priv.has_value() && *priv) {
-            if (verbose) {
-                std::cout << "Camera cover is closed — open the camera cover and try again.\n";
-            }
-            if (strict_pam) {
-                irhello::audit_log(LOG_INFO, "AUTH SKIPPED user=" + user +
-                                                 " reason=privacy_shutter_closed");
-            }
-            return 3;
-        }
-    }
-    if (!cam.start_streaming(err)) {
-        if (verbose) std::cerr << "Stream error: " << err << "\n";
-        return 2;
-    }
-
-    const auto deadline = t0 + std::chrono::milliseconds(cfg.timeout_ms);
-    int frame_idx = 0;
-    int dark_frames = 0;
-    int pitch_black_streak = 0;
-    bool saw_lit_frame = false;
-    int match_hits = 0;
-    int liveness_rejects = 0;
-    bool saw_face = false;
-    float best_sim_seen = -1.0f;
-    double best_delta_seen = 0.0;
-    int best_id_seen = -1;
-    std::string best_label_seen;
-    bool saved_debug = false;
-
-    std::optional<irhello::Frame> last_dark;
-    std::optional<std::vector<uint8_t>> prev_aligned;
-    std::optional<irhello::Embedding> prev_emb;
-
-    while (Clock::now() < deadline) {
-        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          deadline - Clock::now())
-                          .count();
-        if (rem_ms <= 0) break;
-
-        irhello::Frame f;
-        if (!cam.grab_frame(f, static_cast<int>(std::min<long>(rem_ms, 400)), err)) {
-            continue;
-        }
-        ++frame_idx;
-        if (frame_idx <= cfg.warmup_frames) continue;
-
-        if (!saw_lit_frame && cfg.cover_closed_frames > 0 && frame_is_pitch_black_cover(f, cfg)) {
-            ++pitch_black_streak;
-            if (pitch_black_streak >= cfg.cover_closed_frames) {
-                cam.close();
-                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              Clock::now() - t0)
-                              .count();
-                if (verbose) {
-                    std::cout << "Camera cover is closed — open the camera cover and try again ("
-                              << ms << " ms).\n";
-                }
-                if (strict_pam) {
-                    irhello::audit_log(LOG_INFO,
-                                       "AUTH SKIPPED user=" + user +
-                                           " reason=camera_cover_closed ms=" + std::to_string(ms));
-                }
-                return 3;  // Dedicated exit code 3 -> PAM tells user to open cover, then falls back to password
-            }
-        } else if (!frame_is_dark_ambient(f, cfg)) {
-            saw_lit_frame = true;
-            pitch_black_streak = 0;
-        }
-
-        if (frame_is_dark_ambient(f, cfg)) {
-            ++dark_frames;
-            last_dark = std::move(f);
-            continue;
-        }
-        if (!frame_is_usable(f, cfg)) continue;
-
-        irhello::Frame proc = (cfg.use_ambient_subtraction && last_dark.has_value())
-                                  ? irhello::subtract_ir_ambient(f, *last_dark)
-                                  : f;
-
-        auto faces = engine.detect(proc, static_cast<float>(cfg.detect_threshold));
-        const auto* best = pick_best_face(faces);
-        if (!best) {
-            if (verbose) {
-                std::cout << "  frame " << frame_idx << ": no face (mean=" << std::fixed
-                          << std::setprecision(1) << f.stats.mean << ")\n";
-            }
-            continue;
-        }
-        saw_face = true;
-
-        std::vector<uint8_t> aligned;
-        auto emb = engine.extract_embedding(proc, *best, &aligned);
-        if (!emb) continue;
-
-        auto live = irhello::evaluate_liveness(
-            f, last_dark.has_value() ? &(*last_dark) : nullptr,
-            faces, *best, aligned,
-            prev_aligned.has_value() ? &(*prev_aligned) : nullptr, cfg);
-
-        if (!save_debug_prefix.empty() && !saved_debug && live.has_dark_pair) {
-            std::string serr;
-            irhello::save_pgm(save_debug_prefix + "_ir.pgm", proc, serr);
-            irhello::Frame af;
-            af.width = 112;
-            af.height = 112;
-            af.gray = aligned;
-            irhello::save_pgm(save_debug_prefix + "_aligned.pgm", af, serr);
-            saved_debug = true;
-        }
-
-        if (!live.passed) {
-            ++liveness_rejects;
-            if (verbose) {
-                std::cout << "  frame " << frame_idx << ": LIVENESS REJECT ("
-                          << live.reject_reason << ", dIR=" << std::fixed << std::setprecision(1)
-                          << live.ir_delta << ", sharp=" << live.sharpness << ")\n";
-            }
-            continue;
-        }
-
-        // Consecutive embedding consistency check
-        if (prev_emb.has_value()) {
-            float consistency = irhello::FaceEngine::cosine_similarity(*prev_emb, *emb);
-            if (consistency < 0.70f) {
-                match_hits = 0;
-                prev_emb = *emb;
-                prev_aligned = aligned;
-                if (verbose) {
-                    std::cout << "  frame " << frame_idx << ": embedding jump (cons="
-                              << std::fixed << std::setprecision(3) << consistency << ")\n";
-                }
-                continue;
-            }
-        }
-        prev_emb = *emb;
-        prev_aligned = aligned;
-
-        float top_sim = -1.0f;
-        int top_id = -1;
-        std::string top_label;
-        for (const auto& sf : enrolled) {
-            float sim = irhello::FaceEngine::cosine_similarity(*emb, sf.embedding);
-            if (sim > top_sim) {
-                top_sim = sim;
-                top_id = sf.id;
-                top_label = sf.label;
-            }
-        }
-        if (top_sim > best_sim_seen) {
-            best_sim_seen = top_sim;
-            best_delta_seen = live.ir_delta;
-            best_id_seen = top_id;
-            best_label_seen = top_label;
-        }
-
-        bool is_match = (top_sim >= static_cast<float>(cfg.match_threshold));
-        if (verbose) {
-            std::cout << "  frame " << frame_idx << ": det=" << std::fixed << std::setprecision(2)
-                      << best->score << " sim=" << std::setprecision(3) << top_sim
-                      << " dIR=+" << std::setprecision(1) << live.ir_delta
-                      << " sharp=" << live.sharpness
-                      << (live.temporal_mad >= 0 ? (" mad=" + std::to_string(live.temporal_mad).substr(0, 4)) : "")
-                      << (is_match ? " [LIVE+MATCH]" : " [NO]") << "\n";
-        }
-
-        if (is_match) {
-            ++match_hits;
-            if (match_hits >= cfg.required_matches) {
-                cam.close();
-                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              Clock::now() - t0)
-                              .count();
-                if (strict_pam) {
-                    irhello::clear_lockout(user);
-                    std::ostringstream logm;
-                    logm << "AUTH SUCCESS user=" << user << " model=#" << best_id_seen
-                         << " sim=" << std::fixed << std::setprecision(3) << best_sim_seen
-                         << " dIR=" << std::setprecision(1) << best_delta_seen
-                         << " hits=" << match_hits << " ms=" << ms;
-                    irhello::audit_log(LOG_INFO, logm.str());
-                }
-                if (verbose) {
-                    std::cout << "AUTHENTICATED as '" << user << "' (sim=" << std::fixed
-                              << std::setprecision(3) << best_sim_seen << ", dIR=+"
-                              << std::setprecision(1) << best_delta_seen << ", model #"
-                              << best_id_seen << " '" << best_label_seen << "', " << ms
-                              << " ms)\n";
-                }
-                return 0;
-            }
-        } else {
-            match_hits = 0;
-        }
-    }
-
-    cam.close();
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
-    if (strict_pam) {
-        if (saw_face || liveness_rejects > 0) {
-            irhello::record_auth_failure(user, cfg.max_failures, cfg.lockout_seconds);
-        }
-        std::ostringstream logm;
-        logm << "AUTH FAILED user=" << user << " best_sim=" << std::fixed
-             << std::setprecision(3) << best_sim_seen << " liveness_rejects="
-             << liveness_rejects << " ms=" << ms;
-        irhello::audit_log(LOG_WARNING, logm.str());
-    }
-    if (verbose) {
-        std::cout << "NOT MATCHED after " << ms << " ms (frames=" << frame_idx
-                  << ", dark=" << dark_frames << ", liveness_rejects=" << liveness_rejects
-                  << ", best_sim=" << std::fixed << std::setprecision(3) << best_sim_seen
-                  << ", threshold=" << cfg.match_threshold << ")\n";
-    }
-    return 1;
+    return 2;
 }
 
 int cmd_list(const irhello::Config& cfg, const std::string& user) {
