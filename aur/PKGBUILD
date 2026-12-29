@@ -3,7 +3,7 @@
 # Tested on: HP ZBook Power 16 inch G11 A (Quanta HP IR Camera 0408:546a), Arch Linux, KDE Plasma 6.
 
 pkgname=irhello
-pkgver=1.4.1
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Native C++20 active-IR face authentication with KDE Plasma 6 UI (100% AI-generated, no guarantees)"
 arch=('x86_64')
@@ -15,6 +15,7 @@ depends=(
     'pam'
     'openssl'
     'onnxruntime-cpu'
+    'systemd'
     'systemd-libs'
     'v4l-utils'
     'bash'
@@ -32,6 +33,7 @@ makedepends=(
     'ki18n'
 )
 optdepends=(
+    'tpm2-tss: hardware TPM 2.0 sealing for master key (falls back to host key without TPM)'
     'qt6-base: native KDE Plasma 6 preview and configuration UI (irhello-ui)'
     'kxmlgui: KDE Plasma 6 UI (irhello-ui)'
     'kwidgetsaddons: KDE Plasma 6 UI (irhello-ui)'
@@ -47,12 +49,16 @@ source=(
     "${pkgname}-${pkgver}.tar.gz::https://github.com/ebrahimHakimuddin/irhello/archive/refs/tags/v${pkgver}.tar.gz"
     "face_detection_yunet_2023mar.onnx::https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
     "buffalo_l.zip::https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+    "MiniFASNetV2.onnx::https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx"
+    "ocec_s.onnx::https://github.com/PINTO0309/OCEC/releases/download/onnx/ocec_s.onnx"
 )
-noextract=('face_detection_yunet_2023mar.onnx' 'buffalo_l.zip')
+noextract=('face_detection_yunet_2023mar.onnx' 'buffalo_l.zip' 'MiniFASNetV2.onnx' 'ocec_s.onnx')
 sha256sums=(
-    'b072df926033c34b8a27abb38b00178d782a0828fd79baa237e48b7c54a46faa'
+    'fe217039baa1e43c7e8091e164e4928167d0e31edaea4fd2a209353b3cebf1b6'
     '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'
     '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
+    'b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907'
+    '9a346a08b256ad70725044cd2aa582858e108c6f45d42a9c3415afc604ba9b64'
 )
 
 prepare() {
@@ -81,4 +87,8 @@ package() {
         "$pkgdir/usr/share/irhello/models/face_detection_yunet_2023mar.onnx"
     install -Dm644 "$srcdir/arcface_w600k_r50.onnx" \
         "$pkgdir/usr/share/irhello/models/arcface_w600k_r50.onnx"
+    install -Dm644 "$srcdir/MiniFASNetV2.onnx" \
+        "$pkgdir/usr/share/irhello/models/MiniFASNetV2.onnx"
+    install -Dm644 "$srcdir/ocec_s.onnx" \
+        "$pkgdir/usr/share/irhello/models/ocec_s.onnx"
 }

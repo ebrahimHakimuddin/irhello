@@ -1,20 +1,24 @@
 post_install() {
     install -o root -g root -dm755 /etc/irhello
     install -o root -g root -dm700 /etc/irhello/users
-    if [ ! -f /etc/irhello/hmac.key ]; then
-        # Subshell: the umask must not leak into the config file written below
-        (umask 077 && head -c 32 /dev/urandom > /etc/irhello/hmac.key)
-        chown root:root /etc/irhello/hmac.key
-        chmod 600 /etc/irhello/hmac.key
+
+    # Seal TPM 2.0 / host master key and migrate any valid v3 face stores to v4-aes256gcm
+    if [ -x /usr/bin/irhello ]; then
+        if ! /usr/bin/irhello migrate-store; then
+            echo "==> WARNING: master key sealing or v3 -> v4 face store migration failed."
+            echo "==>          Inspect the error above and run: sudo irhello migrate-store"
+        fi
     fi
 
-    # Pin the built-in IR camera (USB ID + physical port) unless that is already done
+    # Pin the built-in IR + companion RGB cameras (USB ID + physical port) unless already pinned
     if [ -x /usr/bin/irhello ] && [ -f /etc/irhello/config.ini ]; then
         if ! grep -qE '^pinned_usb_vid[[:space:]]*=[[:space:]]*[0-9a-fA-F]{4}' /etc/irhello/config.ini ||
-           ! grep -qE '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini; then
-            if ! /usr/bin/irhello pin-camera >/dev/null 2>&1; then
-                echo "==> WARNING: could not auto-pin your built-in IR camera; PAM face unlock will stay disabled until you run:"
-                echo "==>              sudo irhello pin-camera"
+           ! grep -qE '^device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini ||
+           { ! grep -qE '^rgb_device_path[[:space:]]*=[[:space:]]*/dev/v4l/by-path/' /etc/irhello/config.ini &&
+             ! grep -qE '^require_rgb_antispoof[[:space:]]*=[[:space:]]*(false|0|no|off)[[:space:]]*$' /etc/irhello/config.ini; }; then
+            if ! /usr/bin/irhello pin-camera; then
+                echo "==> WARNING: could not auto-pin your built-in IR+RGB camera; PAM face unlock will stay disabled until you run:"
+                echo "==>              sudo irhello pin-camera   (or --ir-only if your laptop has no RGB camera)"
             fi
         fi
     fi
@@ -25,15 +29,27 @@ post_install() {
     fi
 
     cat <<'EOF'
-==> irhello is ready! Open 'IR Hello' from your Application Launcher to enroll & enable face unlock.
+==> irhello v2.0 is ready! Open 'IR Hello' from your Application Launcher to enroll & enable face unlock.
 ==> NOTE: 100% AI-generated software with NO guarantees on other hardware.
-==>       Tested on: HP ZBook Power 16 G11 A (Quanta HP 5MP/IR Camera 0408:546a,
+==>       Tested on: HP ZBook Power 16 G11 A (Quanta HP 5MP/IR Camera 0408:546a + TPM 2.0,
 ==>       Arch Linux, KDE Plasma 6 Wayland).
 EOF
 }
 
 post_upgrade() {
     post_install
+
+    # Upgrade exact legacy v1.x threshold defaults so upgraded users receive v2.0 tightness
+    if [ -f /etc/irhello/config.ini ]; then
+        if grep -qE '^match_threshold[[:space:]]*=[[:space:]]*0\.50?[[:space:]]*$' /etc/irhello/config.ini; then
+            sed -i -E 's/^match_threshold[[:space:]]*=[[:space:]]*0\.50?[[:space:]]*$/match_threshold = 0.70/' /etc/irhello/config.ini
+            echo "==> Upgraded legacy match_threshold (0.50 -> 0.70) in /etc/irhello/config.ini."
+        fi
+        if grep -qE '^detect_threshold[[:space:]]*=[[:space:]]*0\.65[[:space:]]*$' /etc/irhello/config.ini; then
+            sed -i -E 's/^detect_threshold[[:space:]]*=[[:space:]]*0\.65[[:space:]]*$/detect_threshold = 0.72/' /etc/irhello/config.ini
+            echo "==> Upgraded legacy detect_threshold (0.65 -> 0.72) in /etc/irhello/config.ini."
+        fi
+    fi
 
     # Automatically refresh any already-enabled PAM targets to pick up latest hardening (e.g. pam_faillock preauth)
     if [ -x /usr/bin/irhello-pam ]; then
