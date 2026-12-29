@@ -111,12 +111,20 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         return PAM_IGNORE;
     }
 
-    const long long deadline = now_ms() + HARD_TIMEOUT_MS;
+    long long deadline = now_ms() + HARD_TIMEOUT_MS;
     char resp[128];
     while (read_line_timeout(fd, resp, sizeof(resp), deadline) > 0) {
         if (strcmp(resp, "SCANNING") == 0) {
             if (!quiet) {
                 pam_info(pamh, "irhello: Verifying live IR face...");
+            }
+            continue;
+        }
+        if (strcmp(resp, "COVER_WAIT") == 0) {
+            // Extend watchdog while user slides open the physical camera cover
+            deadline = now_ms() + 10000;
+            if (!quiet) {
+                pam_info(pamh, "irhello: Camera cover is closed — slide it open now to unlock...");
             }
             continue;
         }
@@ -130,7 +138,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         if (strcmp(resp, "COVER_CLOSED") == 0) {
             close(fd);
             if (!quiet) {
-                pam_error(pamh, "irhello: Camera cover is closed — open the cover and try again.");
+                pam_info(pamh, "irhello: Camera cover still closed — enter password.");
             }
             return PAM_IGNORE;
         }

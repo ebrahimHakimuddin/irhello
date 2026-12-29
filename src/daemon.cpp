@@ -221,7 +221,9 @@ void handle_client(int cfd, irhello::FaceEngine& warm_engine) {
     // Notify PAM client that active IR verification is starting
     write_all(cfd, "SCANNING\n");
 
-    auto res = irhello::run_ir_verification(cfg, "", user, false, true, "", &warm_engine);
+    auto res = irhello::run_ir_verification(
+        cfg, "", user, false, true, "", &warm_engine,
+        [cfd]() { write_all(cfd, "COVER_WAIT\n"); });
     switch (res.status) {
         case irhello::VerifyStatus::Success:
             write_all(cfd, "OK\n");

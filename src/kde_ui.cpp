@@ -182,8 +182,8 @@ std::string verify_via_daemon(const std::string& user) {
     }
     std::string line;
     std::string result = "NO_MATCH";
-    while (read_sock_line(fd, line, 6000)) {
-        if (line == "SCANNING") continue;
+    while (read_sock_line(fd, line, 10000)) {
+        if (line == "SCANNING" || line == "COVER_WAIT") continue;
         result = line;
         break;
     }
@@ -1189,7 +1189,8 @@ void MainWindow::onSaveConfig() {
         << "warmup_frames = " << cfg_.warmup_frames << "\n"
         << "cover_closed_frames = " << cfg_.cover_closed_frames << "\n"
         << "cover_closed_max_mean = " << cfg_.cover_closed_max_mean << "\n"
-        << "cover_closed_max_pixel = " << static_cast<int>(cfg_.cover_closed_max_pixel) << "\n\n"
+        << "cover_closed_max_pixel = " << static_cast<int>(cfg_.cover_closed_max_pixel) << "\n"
+        << "cover_wait_ms = " << cfg_.cover_wait_ms << "\n\n"
         << "[liveness]\n"
         << "require_ir_pulse = " << (cfg_.require_ir_pulse ? "true" : "false") << "\n"
         << "use_ambient_subtraction = " << (cfg_.use_ambient_subtraction ? "true" : "false") << "\n"

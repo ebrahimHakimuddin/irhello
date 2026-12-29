@@ -71,6 +71,7 @@ void parse_config_stream(std::istream& in, Config& cfg, bool allow_path_override
             else if (key == "cover_closed_frames") cfg.cover_closed_frames = std::stoi(val);
             else if (key == "cover_closed_max_mean") cfg.cover_closed_max_mean = std::stod(val);
             else if (key == "cover_closed_max_pixel") cfg.cover_closed_max_pixel = static_cast<uint8_t>(std::stoul(val));
+            else if (key == "cover_wait_ms") cfg.cover_wait_ms = std::stoi(val);
             else if (key == "require_ir_pulse") cfg.require_ir_pulse = parse_bool(val);
             else if (key == "use_ambient_subtraction") cfg.use_ambient_subtraction = parse_bool(val);
             else if (key == "min_ir_pulse_delta") cfg.min_ir_pulse_delta = std::stod(val);

@@ -31,10 +31,12 @@ struct Config {
     double min_frame_stdev = 15.0;
     double dark_frame_max_mean = 20.0;
     int warmup_frames = 8;
-    // Fast-fail if physical lens cover is closed (N consecutive pitch-black frames)
+    // Fast-fail / wait if physical lens cover is closed (N consecutive pitch-black frames)
     int cover_closed_frames = 6;
     double cover_closed_max_mean = 3.5;
     uint8_t cover_closed_max_pixel = 20;
+    // How long to wait after prompting user to slide cover open (0 = immediate password fallback)
+    int cover_wait_ms = 5000;
 
     // Active IR Liveness & Presentation Attack Detection
     bool require_ir_pulse = true;

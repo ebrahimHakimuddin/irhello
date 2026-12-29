@@ -50,7 +50,8 @@ VerifyOutcome run_ir_verification(
     bool verbose,
     bool strict_pam,
     const std::string& save_debug_prefix,
-    FaceEngine* warm_engine) {
+    FaceEngine* warm_engine,
+    const std::function<void()>& on_cover_closed) {
     VerifyOutcome out;
 
     if (strict_pam && cfg.skip_ssh && IrCamera::is_ssh_session()) {
@@ -150,11 +151,12 @@ VerifyOutcome run_ir_verification(
         return out;
     }
 
-    const auto deadline = t0 + std::chrono::milliseconds(cfg.timeout_ms);
+    auto deadline = t0 + std::chrono::milliseconds(cfg.timeout_ms);
     int frame_idx = 0;
     int dark_frames = 0;
     int pitch_black_streak = 0;
     bool saw_lit_frame = false;
+    bool waiting_for_cover_open = false;
     int match_hits = 0;
     int liveness_rejects = 0;
     bool saw_face = false;
@@ -179,7 +181,17 @@ VerifyOutcome run_ir_verification(
 
         if (!saw_lit_frame && cfg.cover_closed_frames > 0 && frame_is_pitch_black_cover(f, cfg)) {
             ++pitch_black_streak;
-            if (pitch_black_streak >= cfg.cover_closed_frames) {
+            if (!waiting_for_cover_open && pitch_black_streak >= cfg.cover_closed_frames) {
+                if (cfg.cover_wait_ms > 0) {
+                    waiting_for_cover_open = true;
+                    deadline = Clock::now() + std::chrono::milliseconds(cfg.cover_wait_ms);
+                    if (on_cover_closed) on_cover_closed();
+                    if (verbose) {
+                        std::cout << "Camera cover is closed — slide it open now to unlock (waiting "
+                                  << (cfg.cover_wait_ms / 1000.0) << "s)...\n";
+                    }
+                    continue;
+                }
                 cam.close();
                 out.duration_ms = static_cast<int>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
@@ -196,7 +208,16 @@ VerifyOutcome run_ir_verification(
                 out.detail = "camera_cover_closed";
                 return out;
             }
+            if (waiting_for_cover_open) continue;
         } else if (!frame_is_dark_ambient(f, cfg)) {
+            if (waiting_for_cover_open) {
+                // User just slid the cover open! Give full recognition window + fresh AE settle
+                waiting_for_cover_open = false;
+                deadline = Clock::now() + std::chrono::milliseconds(cfg.timeout_ms);
+                if (verbose) {
+                    std::cout << "Camera cover opened — verifying face...\n";
+                }
+            }
             saw_lit_frame = true;
             pitch_black_streak = 0;
         }
@@ -332,6 +353,20 @@ VerifyOutcome run_ir_verification(
     cam.close();
     out.duration_ms = static_cast<int>(
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+    if (waiting_for_cover_open) {
+        out.status = VerifyStatus::CoverClosed;
+        out.detail = "camera_cover_closed";
+        if (strict_pam) {
+            audit_log(LOG_INFO, "AUTH SKIPPED user=" + user +
+                                    " reason=camera_cover_closed ms=" +
+                                    std::to_string(out.duration_ms));
+        }
+        if (verbose) {
+            std::cout << "Camera cover remained closed — falling back to password ("
+                      << out.duration_ms << " ms).\n";
+        }
+        return out;
+    }
     out.status = VerifyStatus::NoMatch;
     if (strict_pam) {
         if (saw_face || liveness_rejects > 0) {
