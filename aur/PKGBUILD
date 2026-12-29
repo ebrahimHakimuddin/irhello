@@ -49,9 +49,9 @@ source=(
 )
 noextract=('face_detection_yunet_2023mar.onnx' 'buffalo_l.zip')
 sha256sums=(
-    'SKIP'
+    '97b8018271390cb52207e359a6822bf8db9ab560b415b48dd8b076bf19db9c2c'
     '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'
-    'SKIP'
+    '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
 )
 
 prepare() {
