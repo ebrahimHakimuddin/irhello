@@ -3,7 +3,8 @@ set -euo pipefail
 
 TARGETS=(sudo kde polkit-1 plasmalogin)
 BACKUP_DIR="/etc/irhello/pam-backups"
-PAM_LINE="auth       sufficient   pam_irhello.so  # irhello-managed"
+PAM_FAILLOCK_LINE="auth       required     pam_faillock.so  preauth  # irhello-managed"
+PAM_LINE="auth       sufficient   pam_irhello.so            # irhello-managed"
 
 find_irhello_bin() {
     if [[ -x /usr/bin/irhello ]]; then
@@ -157,26 +158,22 @@ enable_one() {
 
     local tmp
     tmp="$(mktemp "/etc/pam.d/.${t}.irhello.XXXXXX")"
-    awk -v line="$PAM_LINE" '
+    awk -v fl="$PAM_FAILLOCK_LINE" -v line="$PAM_LINE" '
         BEGIN { inserted = 0 }
         /^#%PAM-1\.0/ && !inserted {
             print $0
+            print fl
             print line
             inserted = 1
             next
         }
         { print $0 }
-        END {
-            if (!inserted) {
-                # Prepend if file lacked #%PAM-1.0 header
-                print line
-            }
-        }
     ' "$etc_file" > "$tmp"
 
-    # If file lacked #%PAM-1.0, put PAM_LINE at the very top instead of bottom
+    # If file lacked #%PAM-1.0, prepend both lines at the very top
     if ! head -n 1 "$etc_file" | grep -q '^#%PAM-1\.0'; then
         {
+            echo "$PAM_FAILLOCK_LINE"
             echo "$PAM_LINE"
             cat "$etc_file"
         } > "$tmp"
@@ -193,7 +190,7 @@ disable_one() {
     local etc_file="/etc/pam.d/$t"
     local usr_file="/usr/lib/pam.d/$t"
 
-    if [[ ! -f "$etc_file" ]] || ! grep -q 'pam_irhello\.so' "$etc_file"; then
+    if [[ ! -f "$etc_file" ]] || ! grep -qE 'pam_irhello\.so|# irhello-managed' "$etc_file"; then
         echo "  [=] $t: already disabled"
         return 0
     fi
@@ -202,7 +199,7 @@ disable_one() {
 
     local tmp
     tmp="$(mktemp "/etc/pam.d/.${t}.irhello.XXXXXX")"
-    grep -v 'pam_irhello\.so' "$etc_file" > "$tmp" || true
+    grep -vE 'pam_irhello\.so|# irhello-managed' "$etc_file" > "$tmp" || true
     chown root:root "$tmp"
     chmod 644 "$tmp"
     mv "$tmp" "$etc_file"
@@ -248,10 +245,11 @@ cmd_wizard() {
     echo "Target user: $target_user"
     echo ""
 
-    echo "[Step 1/4] Checking installation & security invariants..."
+    echo "[Step 1/4] Pinning IR camera USB ID & checking security invariants..."
     preflight_enable
     local bin
     bin="$(find_irhello_bin)"
+    "$bin" pin-camera || true
     if ! "$bin" security-check --user "$target_user"; then
         echo ""
         echo "Security check reported an issue above. Fix it before enabling PAM." >&2

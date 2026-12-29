@@ -258,6 +258,64 @@ bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
     return true;
 }
 
+bool detect_uvc_usb_ids(const std::string& dev_path, std::string& out_vid,
+                        std::string& out_pid, std::string& out_bypath,
+                        std::string& err) {
+    struct stat st{};
+    if (::stat(dev_path.c_str(), &st) != 0 || !S_ISCHR(st.st_mode)) {
+        err = "Cannot stat video device: " + dev_path;
+        return false;
+    }
+    unsigned int maj = major(st.st_rdev);
+    unsigned int min = minor(st.st_rdev);
+    if (maj != 81) {
+        err = "Not a V4L2 character device";
+        return false;
+    }
+
+    fs::path sys_char = fs::path("/sys/dev/char") / (std::to_string(maj) + ":" + std::to_string(min));
+    std::error_code ec;
+    fs::path v4l_dir = fs::canonical(sys_char, ec);
+    if (ec) {
+        err = "Cannot resolve sysfs node";
+        return false;
+    }
+    fs::path driver_target = fs::canonical(v4l_dir / "device" / "driver", ec);
+    if (ec || driver_target.filename() != "uvcvideo") {
+        err = "Camera driver is not uvcvideo";
+        return false;
+    }
+
+    auto read_trimmed = [](const fs::path& p) -> std::string {
+        std::ifstream f(p);
+        std::string s;
+        std::getline(f, s);
+        return trim_lower(s);
+    };
+    fs::path usb_dev = v4l_dir / "device" / "..";
+    out_vid = read_trimmed(usb_dev / "idVendor");
+    out_pid = read_trimmed(usb_dev / "idProduct");
+    if (out_vid.empty() || out_pid.empty()) {
+        err = "Could not read USB idVendor/idProduct from sysfs";
+        return false;
+    }
+
+    // Find stable /dev/v4l/by-path symlink pointing to the same real /dev/videoN
+    out_bypath.clear();
+    fs::path real_dev = fs::canonical(dev_path, ec);
+    if (!ec && fs::exists("/dev/v4l/by-path")) {
+        for (const auto& entry : fs::directory_iterator("/dev/v4l/by-path", ec)) {
+            if (entry.path().filename().string().find("usbv2") != std::string::npos) continue;
+            fs::path target = fs::canonical(entry.path(), ec);
+            if (!ec && target == real_dev) {
+                out_bypath = entry.path().string();
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 LockoutStatus check_lockout(const std::string& username, int max_failures,
                             int lockout_seconds) {
     LockoutStatus st;

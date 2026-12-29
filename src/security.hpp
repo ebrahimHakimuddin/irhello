@@ -32,6 +32,9 @@ bool constant_time_hex_eq(const std::string& a, const std::string& b);
 // Hardware camera identity check using opened fd (TOCTOU-resistant)
 bool verify_uvc_hardware_fd(int fd, const std::string& expected_vid,
                             const std::string& expected_pid, std::string& err);
+bool detect_uvc_usb_ids(const std::string& dev_path, std::string& out_vid,
+                        std::string& out_pid, std::string& out_bypath,
+                        std::string& err);
 
 // Per-user biometric rate-limiting / lockout
 struct LockoutStatus {

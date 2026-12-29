@@ -57,6 +57,7 @@ void print_usage() {
         << "Usage:\n"
         << "  irhello status [--user USER] [--config PATH]\n"
         << "  irhello security-check [--user USER] [--config PATH]\n"
+        << "  irhello pin-camera [--config PATH]   (pins local IR camera USB VID:PID & path)\n"
         << "  irhello probe [--frames N] [--save PATH] [--config PATH]\n"
         << "  irhello probe-emitter [--config PATH]\n"
         << "  irhello enroll [--user USER] [--label LABEL] [--samples N] [--config PATH]\n"
@@ -530,6 +531,77 @@ int run_verification(const irhello::Config& cfg, const std::string& argv0,
     return 2;
 }
 
+int cmd_pin_camera(const irhello::Config& cfg, const std::string& explicit_cfg_path) {
+    std::string dev = cfg.resolve_device_path();
+    std::string vid, pid, bypath, err;
+    if (!irhello::detect_uvc_usb_ids(dev, vid, pid, bypath, err)) {
+        std::cerr << "Error detecting IR camera USB ID: " << err << "\n";
+        return 1;
+    }
+
+    std::string target_cfg = explicit_cfg_path;
+    if (target_cfg.empty()) {
+        if (geteuid() == 0) target_cfg = "/etc/irhello/config.ini";
+        else if (const char* h = std::getenv("HOME"))
+            target_cfg = std::string(h) + "/.config/irhello/config.ini";
+        else target_cfg = "./config.ini";
+    }
+
+    std::vector<std::string> lines;
+    if (fs::exists(target_cfg)) {
+        std::ifstream in(target_cfg);
+        std::string line;
+        while (std::getline(in, line)) lines.push_back(line);
+    }
+
+    auto set_key = [&](const std::string& k, const std::string& v) {
+        bool found = false;
+        for (auto& l : lines) {
+            std::string t = l;
+            size_t b = t.find_first_not_of(" \t");
+            if (b != std::string::npos) t = t.substr(b);
+            if (t.rfind(k, 0) == 0 && t.find('=') != std::string::npos) {
+                std::string lhs = t.substr(0, t.find('='));
+                while (!lhs.empty() && std::isspace(static_cast<unsigned char>(lhs.back())))
+                    lhs.pop_back();
+                if (lhs == k) {
+                    l = k + " = " + v;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) lines.push_back(k + " = " + v);
+    };
+
+    if (!bypath.empty()) set_key("device_path", bypath);
+    set_key("verify_hardware", "true");
+    set_key("pinned_usb_vid", vid);
+    set_key("pinned_usb_pid", pid);
+
+    std::error_code ec;
+    fs::create_directories(fs::path(target_cfg).parent_path(), ec);
+    std::string tmp = target_cfg + ".tmp";
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out.is_open()) {
+        std::cerr << "Failed to write " << tmp << " (run with sudo for /etc/irhello/config.ini)\n";
+        return 1;
+    }
+    for (const auto& l : lines) out << l << "\n";
+    out.close();
+    fs::rename(tmp, target_cfg, ec);
+    if (ec) {
+        std::cerr << "Failed to update " << target_cfg << ": " << ec.message() << "\n";
+        return 1;
+    }
+
+    std::cout << "Pinned IR camera in " << target_cfg << ":\n"
+              << "  device_path    = " << (bypath.empty() ? dev : bypath) << "\n"
+              << "  pinned_usb_vid = " << vid << "\n"
+              << "  pinned_usb_pid = " << pid << "\n";
+    return 0;
+}
+
 int cmd_list(const irhello::Config& cfg, const std::string& user) {
     irhello::FaceStore store(cfg.resolve_store_dir(), cfg.resolve_hmac_key_path());
     auto faces = store.load_user(user);
@@ -623,6 +695,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "status") return cmd_status(cfg, argv[0], user);
     if (cmd == "security-check") return cmd_security_check(cfg, argv[0], user);
+    if (cmd == "pin-camera") return cmd_pin_camera(cfg, config_path);
     if (cmd == "probe") return cmd_probe(cfg, frames, save_path);
     if (cmd == "probe-emitter") return cmd_probe_emitter(cfg);
     if (cmd == "enroll") return cmd_enroll(cfg, argv[0], user, label, samples);

@@ -1273,9 +1273,11 @@ void MainWindow::onQuickGuidedSetup() {
     const QString qpam = QString::fromStdString(pam_tool);
     QString script = QStringLiteral(
                          "set -e; "
+                         "\"%1\" pin-camera; "
                          "\"%1\" security-check --user \"%2\"; "
                          "\"%1\" enroll --user \"%2\" --label primary; "
                          "\"%1\" test --user \"%2\"; "
+                         "\"%3\" disable recommended; "
                          "\"%3\" enable recommended")
                          .arg(qcli, quser, qpam);
 
