@@ -39,6 +39,7 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+MemorySwapMax=0
 ProtectClock=yes
 ProtectHostname=yes
 ProtectControlGroups=yes

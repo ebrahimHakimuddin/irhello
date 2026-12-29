@@ -258,6 +258,11 @@ LivenessReport evaluate_liveness(
     }
 
     // 4. Texture / sharpness & glossy-print specular-clipping check
+    if (raw_aligned_112.size() != 112 * 112) {
+        rep.reject_reason = "raw alignment unavailable";
+        return rep;
+    }
+
     rep.sharpness = compute_laplacian_variance(aligned_112);
     if (rep.sharpness < cfg.min_sharpness) {
         rep.reject_reason = "IR face sharpness too low (possible spoof/blur)";
@@ -270,10 +275,9 @@ LivenessReport evaluate_liveness(
         // Measure specular saturation on the RAW unstretched IR crop — normalize_ir_frame()
         // stretches [p05..p95] to [0..255], which legitimately clamps a bright face in a dark
         // room to 255 even when the physical IR sensor is nowhere near clipping.
-        const auto& spec_src = (raw_aligned_112.size() == S * S) ? raw_aligned_112 : aligned_112;
         for (int y = 20; y < S - 20; ++y) {
             for (int x = 20; x < S - 20; ++x) {
-                if (spec_src[static_cast<size_t>(y) * S + x] >= 252) ++clipped;
+                if (raw_aligned_112[static_cast<size_t>(y) * S + x] >= 252) ++clipped;
                 ++total;
             }
         }

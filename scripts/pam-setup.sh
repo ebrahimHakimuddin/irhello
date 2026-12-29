@@ -380,7 +380,7 @@ cmd_wizard() {
     fi
 
     echo ""
-    echo "[Step 2/4] Checking enrolled HMAC-signed IR face model..."
+    echo "[Step 2/4] Checking enrolled AES-256-GCM encrypted IR face model..."
     if [[ ! -f "/etc/irhello/users/${target_user}.faces" ]]; then
         read -r -p "Look at your laptop's IR camera and press Enter to enroll now..." _
         "$bin" enroll --user "$target_user" --label primary

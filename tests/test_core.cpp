@@ -269,6 +269,9 @@ static void test_liveness() {
     check(eval(&dark, other, &r0).passed, "moving subject passes");
     check(!eval(&dark, {}, &r0).passed, "missing raw crop is refused");
 
+    // Empty raw crop must be rejected even when there is no previous frame
+    check(!eval(&dark, {}, nullptr).passed, "empty raw crop without prev frame is refused");
+
     // Specular saturation check must inspect raw_aligned_112 (not p95-stretched aligned_112)
     {
         std::vector<uint8_t> stretched_clipped(112 * 112, 255);
@@ -278,6 +281,63 @@ static void test_liveness() {
         auto rep_sat = evaluate_liveness(lit, &dark, {face}, face, r0, raw_saturated, nullptr, cfg);
         check(!rep_sat.passed && rep_sat.reject_reason.find("specular") != std::string::npos,
               "genuinely saturated raw IR crop is refused");
+    }
+
+    // Real model-backed OCEC-S IR eye check (guards against min-max contrast amplification on closed eyes)
+    {
+        std::string mdir;
+        for (const char* cand : {"./models", "/usr/share/irhello/models"}) {
+            if (fs::exists(fs::path(cand) / kEyeModelFile)) { mdir = cand; break; }
+        }
+        if (!mdir.empty()) {
+            FaceEngine eng;
+            std::string merr;
+            if (eng.init(mdir, 2, merr, false)) {
+                auto make_eye_frame = [&](int mode) {
+                    // mode 0 = bare skin, 1 = closed faint lash line, 2 = open eye (sclera + dark iris + pupil)
+                    Frame f; f.width = 640; f.height = 480;
+                    f.gray.assign(640 * 480, 145);
+                    for (int e = 0; e < 2; ++e) {
+                        const int cx = static_cast<int>(face.landmarks[e].x);
+                        const int cy = static_cast<int>(face.landmarks[e].y);
+                        for (int dy = -16; dy <= 16; ++dy) {
+                            for (int dx = -24; dx <= 24; ++dx) {
+                                int px = cx + dx, py = cy + dy;
+                                uint8_t v = 145;
+                                if (mode == 1) {
+                                    // Faint closed eyelid crease
+                                    if (std::abs(dy) <= 1 && std::abs(dx) <= 16) v = 112;
+                                } else if (mode == 2) {
+                                    // Bright sclera oval + dark iris + darker pupil + specular glint
+                                    double ell = (dx * dx) / (18.0 * 18.0) + (dy * dy) / (8.0 * 8.0);
+                                    if (ell <= 1.0) {
+                                        v = 210;
+                                        double r2 = dx * dx + dy * dy;
+                                        if (r2 <= 42.0) v = 55;
+                                        if (r2 <= 14.0) v = 18;
+                                        if ((dx - 2) * (dx - 2) + (dy + 2) * (dy + 2) <= 2) v = 240;
+                                    } else if (std::abs(dy + 9) <= 1 && std::abs(dx) <= 17) {
+                                        v = 70;
+                                    }
+                                }
+                                f.gray[static_cast<size_t>(py) * 640 + px] = v;
+                            }
+                        }
+                    }
+                    f.stats = compute_frame_stats(f.gray);
+                    return f;
+                };
+                auto skin = eng.classify_eyes_ir(make_eye_frame(0), face);
+                auto closed = eng.classify_eyes_ir(make_eye_frame(1), face);
+                auto open = eng.classify_eyes_ir(make_eye_frame(2), face);
+                check(skin.ok && skin.right_prob < 0.30f && skin.left_prob < 0.30f,
+                      "OCEC-S IR rejects bare skin");
+                check(closed.ok && closed.right_prob < 0.50f && closed.left_prob < 0.50f,
+                      "OCEC-S IR rejects closed faint lash line");
+                check(open.ok && open.right_prob > 0.60f && open.left_prob > 0.60f,
+                      "OCEC-S IR accepts open eye");
+            }
+        }
     }
 
     // RGB lighting anti-downgrade classification

@@ -22,14 +22,14 @@
 
 ---
 
-## Features & Security Architecture (`v2.0.0`)
+## Features & Security Architecture (`v2.0.2`)
 
 - **Zero Python / `dlib` runtime:** Pure C++20 + ONNX Runtime CPU — immune to Arch Python version upgrades.
 - **4 SHA-256-Pinned ONNX Models:**
   - **YuNet** (`face_detection_yunet_2023mar.onnx`, ~5.5 ms) — face detection + 5-point landmarks on both IR and RGB.
   - **InsightFace ArcFace ResNet50** (`arcface_w600k_r50.onnx`, 512-d, ~43 ms) — identity matching (`match_threshold = 0.70`, PAM floor `0.60`) + cross-modal RGB↔IR binding.
   - **MiniFASNet-V2** (`MiniFASNetV2.onnx`, ~4.3 ms) — neural presentation-attack detection on the `2.7×` RGB face crop to block printed photos, cutouts, and 2D screen replays.
-  - **OCEC-S** (`ocec_s.onnx`, ~0.7 ms batched) — neural open-eye detector on full-resolution normalized IR eye patches to reject sleeping/closed-eye unlocks in both daylight and darkness.
+  - **OCEC-S** (`ocec_s.onnx`, ~0.7 ms batched) — neural open-eye detector run on the synchronized RGB frame (matching its native RGB training domain) with brightness-normalized IR fallback for IR-only / dark-room modes, rejecting sleeping/closed-eye unlocks.
 - **Dual-Sensor Anti-Downgrade & Active-IR Liveness (`src/liveness.cpp`, `src/verifier.cpp`):**
   - Pairs alternating IR-flood-ON and IR-flood-OFF frames (`ΔIR >= 25.0`, at most 2 frames apart) and subtracts ambient IR before recognition.
   - Enforces Laplacian sharpness, eye & mouth local texture, lower/upper IR albedo occlusion guards, glossy-print specular limits, anti-shoulder-surfing (on both IR and RGB), same-landmark raw temporal MAD, and **3 consecutive** verified matching lit frames.
@@ -41,7 +41,7 @@
 - **TPM 2.0 Sealed Key & AES-256-GCM Encrypted Face Store (`v4-aes256gcm`):**
   - Seals a 256-bit master key to your laptop's **TPM 2.0 + host key** (`systemd-creds --with-key=host+tpm2 --tpm2-pcrs=""`, falling back cleanly to `--with-key=host` on non-TPM machines) in `/etc/irhello/master.key.cred` (`0600`). No fragile PCR bindings, so Arch kernel/BIOS updates won't break enrollment.
   - `irhellod.service` loads it into non-swappable RAMFS via `LoadCredentialEncrypted=` while keeping `/etc/irhello` read-only and never exposing `/dev/tpmrm0` (`systemd-analyze security`: `1.1 OK`).
-  - Every `/etc/irhello/users/<user>.faces` file is encrypted at rest with **HKDF-SHA256** (fresh per-write 128-bit salt + username domain info) and **AES-256-GCM** (`AAD = "v4-aes256gcm\nuser=<user>\n"`). `sudo irhello migrate-store` safely upgrades verified legacy `v3` stores and shreds plaintext `hmac.key`.
+  - Every `/etc/irhello/users/<user>.faces` file is encrypted at rest with **HKDF-SHA256** (fresh per-write 128-bit salt + username domain info) and **AES-256-GCM** (`AAD = "v4-aes256gcm\nuser=<user>\n"`). `sudo irhello migrate-store` safely upgrades verified legacy `v3` stores and removes legacy plaintext `hmac.key`.
 - **Daemon + PAM module:** `pam_irhello.so` sends `VERIFY <user> <service>` to the socket-activated, sandboxed `irhellod` over `/run/irhello/auth.sock`. On miss, timeout, or error it returns `PAM_IGNORE` for clean password fallback.
 - **Local sessions only (`src/session_policy.c`):** PAM and daemon share one kernel-verified `sd-login` policy (`seat0`, non-remote). `sudo` and `polkit-1` are opt-in and additionally blocked during any remote session or while the screen is locked (`LockedHint` checked under a bounded 1.0 s non-blocking D-Bus deadline inside `irhellod`).
 - **Lockout:** Biometrics lock for 5 minutes after 3 failures. Aborting a scan after a face was seen counts as a failure.
@@ -92,7 +92,7 @@ sudo irhello pin-camera
 ```
 
 ### 2. Run the Guided PAM Setup Wizard
-The wizard checks security invariants, enrolls your HMAC-signed IR face model into `/etc/irhello/users/`, requires a passing live verification test before editing any PAM file, saves timestamped backups in `/etc/irhello/pam-backups/`, and lets you toggle each target:
+The wizard checks security invariants, enrolls your AES-256-GCM encrypted IR face model into `/etc/irhello/users/`, requires a passing live verification test before editing any PAM file, saves timestamped backups in `/etc/irhello/pam-backups/`, and lets you toggle each target:
 
 ```bash
 sudo irhello-pam wizard

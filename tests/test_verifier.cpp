@@ -185,7 +185,7 @@ std::optional<Embedding> FaceEngine::extract_embedding_bgr(const RgbFrame&, cons
     return e;
 }
 EyeOpenResult FaceEngine::classify_eyes_ir(const Frame&, const FaceDetection&) const {
-    if (current() == 'e') return {0.10f, 0.12f, true};
+    if (current() == 'E') return {0.10f, 0.12f, true};
     return {0.95f, 0.96f, true};
 }
 EyeOpenResult FaceEngine::classify_eyes_bgr(const RgbFrame&, const FaceDetection&) const {
@@ -258,7 +258,8 @@ int main() {
     check(!ok(run("dMdMnnnM")), "a lit frame more than 2 frames after the dark one is refused");
 
     // Neural liveness, anti-downgrade & cross-sensor checks (using REAL liveness.cpp logic)
-    check(!ok(run("dedede")) && g_failures_recorded == 1, "closed eyes refused + failure");
+    check(!ok(run("dedede")) && g_failures_recorded == 1, "closed eyes (RGB) refused + failure");
+    check(ok(run("dEdEdE")), "RGB mode calls RGB eye classifier, not IR");
     check(!ok(run("dsdsds")) && g_failures_recorded == 1, "MiniFASNet spoof refused + failure");
     check(!ok(run("DtDtDt")) && g_failures_recorded == 1, "taped RGB lens in lit room refused + failure");
     check(!ok(run("dfdfdf")) && g_failures_recorded == 1, "flashlight saturation refused + failure");
@@ -285,6 +286,8 @@ int main() {
     check(!ok(run("dMdMdM", ir_only)), "IR-only mode rejects 3 hits (needs 4)");
     check(!ok(run("dqdqdqdq", ir_only)), "IR-only mode rejects sim=0.72 (< 0.75)");
     check(!ok(run("drdrdrdr", ir_only)), "IR-only mode rejects dIR=28 (< 35)");
+    check(!ok(run("dEdEdEdE", ir_only)), "IR-only mode calls IR eye classifier and rejects closed eyes");
+    check(ok(run("dededede", ir_only)), "IR-only mode does not call RGB eye classifier");
     check(ok(run("dMdMdMdM", ir_only)), "IR-only mode succeeds with 4 hits + sim>=0.75 + dIR>=35");
 
     // RGB EBUSY: fast skip to password with ZERO lockout penalty and NO IR-only downgrade

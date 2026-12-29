@@ -215,13 +215,19 @@ std::vector<FaceDetection> run_yunet_tensor(Ort::Session& det_session, Ort::Memo
                 det.w = bw / scale;
                 det.h = bh / scale;
                 det.score = score;
+                bool finite_ok = std::isfinite(det.x) && std::isfinite(det.y) &&
+                                 std::isfinite(det.w) && std::isfinite(det.h) &&
+                                 det.w > 0.0f && det.h > 0.0f && std::isfinite(det.score);
                 for (int k = 0; k < 5; ++k) {
                     det.landmarks[k].x =
                         (static_cast<float>(c) + kps[idx * 10 + 2 * k + 0]) * stride / scale;
                     det.landmarks[k].y =
                         (static_cast<float>(r) + kps[idx * 10 + 2 * k + 1]) * stride / scale;
+                    if (!std::isfinite(det.landmarks[k].x) || !std::isfinite(det.landmarks[k].y)) {
+                        finite_ok = false;
+                    }
                 }
-                candidates.push_back(det);
+                if (finite_ok) candidates.push_back(det);
             }
         }
     }
@@ -527,12 +533,12 @@ EyeOpenResult FaceEngine::classify_eyes_ir(const Frame& proc, const FaceDetectio
     std::vector<float> raw_crop(plane, 0.0f);
 
     // Pack [0] = right eye (lm[0]), [1] = left eye (lm[1]) as [2, 3, 24, 40] float32 in [0, 1].
-    // Per-crop normalize from raw unclipped IR so whole-frame p95 clipping or a side-mounted
-    // IR flood LED does not asymmetrically wash out one eye.
+    // Scale each raw eye crop by its peak brightness only (lo = 0): corrects side-mounted IR LED
+    // illumination asymmetry without min-max stretching faint lash lines on closed eyes.
     for (int e = 0; e < 2; ++e) {
         const float cx = lm[e].x;
         const float cy = lm[e].y;
-        float lo = 255.0f, hi = 0.0f;
+        float hi = 0.0f;
         for (int y = 0; y < kEyeH; ++y) {
             const float ly = ((static_cast<float>(y) + 0.5f) / kEyeH - 0.5f) * eh;
             for (int x = 0; x < kEyeW; ++x) {
@@ -541,14 +547,13 @@ EyeOpenResult FaceEngine::classify_eyes_ir(const Frame& proc, const FaceDetectio
                 const float sy = cy + lx * sin_t + ly * cos_t;
                 const float v = sample_bilinear(proc.gray, proc.width, proc.height, sx, sy);
                 raw_crop[static_cast<size_t>(y) * kEyeW + x] = v;
-                lo = std::min(lo, v);
                 hi = std::max(hi, v);
             }
         }
-        const float span = std::max(hi - lo, 24.0f);
+        const float span = std::max(hi, 24.0f);
         const size_t base = static_cast<size_t>(e) * one_img;
         for (size_t idx = 0; idx < plane; ++idx) {
-            const float val = std::clamp((raw_crop[idx] - lo) / span, 0.0f, 1.0f);
+            const float val = std::clamp(raw_crop[idx] / span, 0.0f, 1.0f);
             batch[base + idx] = val;
             batch[base + plane + idx] = val;
             batch[base + 2 * plane + idx] = val;

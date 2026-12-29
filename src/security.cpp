@@ -562,9 +562,18 @@ bool seal_master_key_cred(const SecureKey& key, const std::string& cred_path,
 
     // Ensure sealed credential bytes hit disk before atomic rename (and before any legacy key wipe)
     int tfd = ::open(tmp.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (tfd >= 0) {
-        ::fsync(tfd);
-        ::close(tfd);
+    if (tfd < 0) {
+        err = "Failed to open " + tmp + " for fsync: " + std::strerror(errno);
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    int fsync_rc = ::fsync(tfd);
+    int fsync_err = errno;
+    ::close(tfd);
+    if (fsync_rc != 0) {
+        err = "Failed to fsync " + tmp + ": " + std::strerror(fsync_err);
+        ::unlink(tmp.c_str());
+        return false;
     }
     if (::rename(tmp.c_str(), cred_path.c_str()) != 0) {
         err = "Failed to commit " + cred_path + ": " + std::strerror(errno);

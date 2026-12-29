@@ -546,7 +546,7 @@ void CameraWorker::run() {
                         if (store.add_face(username_, enroll_label, avg, new_id, serr)) {
                             emit enrollmentFinished(
                                 true,
-                                QStringLiteral("Enrolled HMAC-signed model #%1 ('%2').")
+                                QStringLiteral("Enrolled AES-256-GCM encrypted model #%1 ('%2').")
                                     .arg(new_id)
                                     .arg(QString::fromStdString(enroll_label)));
                         } else {
@@ -1558,7 +1558,7 @@ void MainWindow::onEnrollSystemPam() {
     refreshSystemStatus();
 
     if (res.ok) {
-        showBanner(QStringLiteral("Enrolled HMAC-signed face model into /etc/irhello/users/%1.faces.")
+        showBanner(QStringLiteral("Enrolled AES-256-GCM encrypted face model into /etc/irhello/users/%1.faces.")
                        .arg(QString::fromStdString(username_)),
                    KMessageWidget::Positive);
     } else if (res.exit_code == 3) {
@@ -1585,7 +1585,7 @@ void MainWindow::onQuickGuidedSetup() {
         QStringLiteral(
             "This will authenticate once via KDE Polkit (pkexec) to:\n\n"
             "  1. Pin your built-in IR camera USB hardware ID\n"
-            "  2. Enroll your live IR face into the root HMAC-signed PAM store\n"
+            "  2. Enroll your live IR face into the root AES-256-GCM encrypted PAM store\n"
             "  3. Run a mandatory live IR verification test\n"
             "  4. Enable IR Hello for the KDE Lock Screen\n"
             "     (sudo, admin prompts and boot login keep asking for your password unless you opt in)\n\n"
@@ -1674,7 +1674,7 @@ int main(int argc, char** argv) {
     KAboutData about(
         QStringLiteral("irhello-ui"),
         QStringLiteral("IR Hello"),
-        QStringLiteral("2.0.0"),
+        QStringLiteral("2.0.2"),
         QStringLiteral("Native KDE IR Face Authentication for Linux"),
         KAboutLicense::MIT);
     KAboutData::setApplicationData(about);

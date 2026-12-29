@@ -198,6 +198,7 @@ VerifyOutcome run_ir_verification(
     int liveness_rejects = 0;
     bool saw_face = false;
     bool saved_debug = false;
+    std::string last_reject_reason;
 
     DarkFramePair dark_pair;
     std::optional<Frame> prev_raw_frame;
@@ -334,6 +335,7 @@ VerifyOutcome run_ir_verification(
 
         if (!live.passed) {
             ++liveness_rejects;
+            last_reject_reason = live.reject_reason;
             if (verbose) {
                 std::cout << "  frame " << frame_idx << ": LIVENESS REJECT ("
                           << live.reject_reason << ", dIR=" << std::fixed << std::setprecision(1)
@@ -359,6 +361,7 @@ VerifyOutcome run_ir_verification(
             eff_req_matches = std::max(eff_req_matches, 4);
             if (live.ir_delta < eff_min_delta) {
                 ++liveness_rejects;
+                last_reject_reason = "ir_only_low_delta";
                 if (verbose) {
                     std::cout << "  frame " << frame_idx
                               << ": IR-ONLY REJECT (dIR=" << std::fixed << std::setprecision(1)
@@ -376,6 +379,7 @@ VerifyOutcome run_ir_verification(
             std::string rgb_err;
             if (!rgb_cam.grab_latest(rgb_frame, 60, rgb_err)) {
                 ++liveness_rejects;
+                last_reject_reason = "rgb_grab_failed";
                 if (verbose) {
                     std::cout << "  frame " << frame_idx << ": RGB REJECT (" << rgb_err << ")\n";
                 }
@@ -384,6 +388,7 @@ VerifyOutcome run_ir_verification(
             if (f.timestamp_us > 0 && rgb_frame.timestamp_us > 0 &&
                 std::abs(rgb_frame.timestamp_us - f.timestamp_us) > kMaxDualSensorSkewUs) {
                 ++liveness_rejects;
+                last_reject_reason = "rgb_timestamp_skew";
                 if (verbose) {
                     std::cout << "  frame " << frame_idx << ": RGB REJECT (timestamp skew > 150ms)\n";
                 }
@@ -393,6 +398,7 @@ VerifyOutcome run_ir_verification(
             RgbLightState rlight = classify_rgb_lighting(rgb_frame.luma_stats, fresh_dark, cfg);
             if (rlight == RgbLightState::OccludedTaped) {
                 ++liveness_rejects;
+                last_reject_reason = "rgb_occluded_taped";
                 if (verbose) {
                     std::cout << "  frame " << frame_idx
                               << ": RGB REJECT (RGB lens occluded/taped while room is lit)\n";
@@ -401,6 +407,7 @@ VerifyOutcome run_ir_verification(
             }
             if (rlight == RgbLightState::Saturated) {
                 ++liveness_rejects;
+                last_reject_reason = "rgb_saturated";
                 if (verbose) {
                     std::cout << "  frame " << frame_idx
                               << ": RGB REJECT (RGB sensor saturated/whiteout)\n";
@@ -411,6 +418,7 @@ VerifyOutcome run_ir_verification(
                 const bool room_truly_dark = (fresh_dark != nullptr && fresh_dark->stats.mean < 8.0);
                 if (!cfg.allow_dark_ir_fallback || !room_truly_dark) {
                     ++liveness_rejects;
+                    last_reject_reason = "rgb_too_dark";
                     if (verbose) {
                         std::cout << "  frame " << frame_idx
                                   << ": RGB REJECT (RGB too dark, mean=" << std::fixed
@@ -425,6 +433,7 @@ VerifyOutcome run_ir_verification(
                 eff_req_matches = std::max(eff_req_matches, 4);
                 if (live.ir_delta < eff_min_delta) {
                     ++liveness_rejects;
+                    last_reject_reason = "dark_fallback_low_delta";
                     if (verbose) {
                         std::cout << "  frame " << frame_idx
                                   << ": DARK-FALLBACK REJECT (dIR=" << std::fixed
@@ -439,6 +448,7 @@ VerifyOutcome run_ir_verification(
                 const auto* rgb_best = pick_best_face(rgb_faces);
                 if (!rgb_best) {
                     ++liveness_rejects;
+                    last_reject_reason = "rgb_no_face";
                     if (verbose) {
                         std::cout << "  frame " << frame_idx
                                   << ": RGB REJECT (no face in RGB frame, mean=" << std::fixed
@@ -451,6 +461,7 @@ VerifyOutcome run_ir_verification(
                                                   *rgb_best, rgb_frame.width, rgb_frame.height,
                                                   rgb_faces, cfg, geo_reason)) {
                     ++liveness_rejects;
+                    last_reject_reason = geo_reason;
                     if (verbose) {
                         std::cout << "  frame " << frame_idx << ": RGB REJECT (" << geo_reason << ")\n";
                     }
@@ -462,6 +473,7 @@ VerifyOutcome run_ir_verification(
                 if (!spoof.ok || spoof.live_prob < static_cast<float>(cfg.min_antispoof_score) ||
                     spoof.live_prob < spoof.print_prob || spoof.live_prob < spoof.replay_prob) {
                     ++liveness_rejects;
+                    last_reject_reason = "antispoof_reject";
                     if (verbose) {
                         std::cout << "  frame " << frame_idx << ": ANTISPOOF REJECT (live="
                                   << std::fixed << std::setprecision(3) << spoof.live_prob
@@ -486,6 +498,7 @@ VerifyOutcome run_ir_verification(
             if (!eyes.ok || eyes.right_prob < static_cast<float>(cfg.min_eye_open_prob) ||
                 eyes.left_prob < static_cast<float>(cfg.min_eye_open_prob)) {
                 ++liveness_rejects;
+                last_reject_reason = have_usable_rgb ? "eyes_closed_rgb" : "eyes_closed_ir";
                 if (verbose) {
                     std::cout << "  frame " << frame_idx << ": EYES REJECT ("
                               << (have_usable_rgb ? "RGB " : "IR ")
@@ -625,8 +638,11 @@ VerifyOutcome run_ir_verification(
         record_auth_failure(user, cfg.max_failures, cfg.lockout_seconds);
         std::ostringstream logm;
         logm << "AUTH FAILED user=" << user << " best_sim=" << std::fixed << std::setprecision(3)
-             << out.best_sim << " liveness_rejects=" << liveness_rejects
-             << " ms=" << out.duration_ms;
+             << out.best_sim << " liveness_rejects=" << liveness_rejects;
+        if (!last_reject_reason.empty()) {
+            logm << " last_reject=\"" << last_reject_reason << "\"";
+        }
+        logm << " ms=" << out.duration_ms;
         audit_log(LOG_WARNING, logm.str());
     }
     if (verbose) {
