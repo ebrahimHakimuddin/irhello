@@ -211,7 +211,11 @@ int cmd_security_check(const irhello::Config& cfg, const std::string& argv0, con
         check("System HMAC key /etc/irhello/hmac.key", ok, ok ? "root-owned, 0600" : err);
     }
 
-    // 5. Active liveness settings
+    // 5. Config syntax & active liveness settings
+    check("Config syntax", cfg.load_warning.empty(),
+          cfg.load_warning.empty()
+              ? "all parsed keys valid"
+              : ("malformed value for key '" + cfg.load_warning + "' (fell back to default)"));
     check("Active IR pulse liveness", cfg.require_ir_pulse && cfg.use_ambient_subtraction,
           "require_ir_pulse=" + std::string(cfg.require_ir_pulse ? "true" : "false") +
               ", ambient_sub=" + std::string(cfg.use_ambient_subtraction ? "true" : "false") +
@@ -420,7 +424,7 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
     int pitch_black_streak = 0;
     bool saw_lit_frame = false;
     irhello::DarkFramePair dark_pair;
-    std::optional<std::vector<uint8_t>> prev_raw_aligned;
+    std::optional<irhello::Frame> prev_raw_frame;
 
     while (static_cast<int>(collected.size()) < samples && Clock::now() < deadline) {
         irhello::Frame f;
@@ -463,6 +467,10 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
         if (!emb) continue;
 
         auto raw_aligned = irhello::FaceEngine::align_raw(f, *best);
+        std::optional<std::vector<uint8_t>> prev_raw_aligned;
+        if (prev_raw_frame) {
+            prev_raw_aligned = irhello::FaceEngine::align_raw(*prev_raw_frame, *best);
+        }
         auto live = irhello::evaluate_liveness(
             f, fresh_dark, faces, *best, aligned, raw_aligned,
             prev_raw_aligned ? &*prev_raw_aligned : nullptr, cfg);
@@ -480,7 +488,7 @@ int cmd_enroll(const irhello::Config& cfg, const std::string& argv0,
             }
         }
 
-        prev_raw_aligned = std::move(raw_aligned);
+        prev_raw_frame = f;
         collected.push_back(*emb);
         std::cout << "  Captured sample " << collected.size() << "/" << samples
                   << " (det=" << std::fixed << std::setprecision(2) << best->score
@@ -741,7 +749,8 @@ int main(int argc, char** argv) {
     }
 
     irhello::Config cfg = irhello::Config::load(config_path);
-    if (geteuid() == 0 && (cmd == "test" || cmd == "enroll" || cmd == "security-check")) {
+    if (geteuid() == 0 &&
+        (cmd == "test" || cmd == "verify" || cmd == "enroll" || cmd == "security-check")) {
         cfg.enforce_strict_bounds();
     }
 

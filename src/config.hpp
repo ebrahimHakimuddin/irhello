@@ -71,6 +71,9 @@ struct Config {
     std::string store_dir;
     std::string hmac_key_path;
 
+    // Non-serialized diagnostic: first malformed key ignored during load (if any)
+    std::string load_warning;
+
     static Config load(const std::string& explicit_path = "");
     // Hardened loader for PAM: ignores all env vars and user-writable paths
     static bool load_strict_pam(Config& out, std::string& err);

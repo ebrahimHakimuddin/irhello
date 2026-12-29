@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -1082,9 +1083,21 @@ void MainWindow::onTestUnlockClicked() {
         stopCamera();
         showBanner(QStringLiteral("Verifying live IR face via irhellod..."),
                    KMessageWidget::Information);
-        QApplication::processEvents();
 
-        std::string res = verify_via_daemon(username_);
+        // Run socket call on a worker thread so Wayland repainting & pings stay responsive
+        std::string res;
+        bool done = false;
+        QEventLoop loop;
+        QThread* t = QThread::create([&]() { res = verify_via_daemon(username_); });
+        QObject::connect(t, &QThread::finished, &loop, [&]() {
+            done = true;
+            loop.quit();
+        });
+        t->start();
+        if (!done) loop.exec(QEventLoop::ExcludeUserInputEvents);
+        t->wait();
+        delete t;
+
         if (was_running) startCamera();
         refreshSystemStatus();
 
@@ -1097,6 +1110,15 @@ void MainWindow::onTestUnlockClicked() {
         } else if (res.rfind("LOCKED", 0) == 0) {
             showBanner(QStringLiteral("Biometric auth temporarily locked after failed attempts — enter password."),
                        KMessageWidget::Warning);
+        } else if (res == "BUSY") {
+            showBanner(QStringLiteral("IR scanner is currently busy with another verification — try again in a moment."),
+                       KMessageWidget::Warning);
+        } else if (res == "SKIP") {
+            showBanner(QStringLiteral("Verification skipped by irhellod policy (check journalctl -t irhello)."),
+                       KMessageWidget::Warning);
+        } else if (res == "NO_DAEMON") {
+            showBanner(QStringLiteral("Could not connect to irhellod socket (/run/irhello/auth.sock)."),
+                       KMessageWidget::Error);
         } else {
             showBanner(QStringLiteral("Face did not match (%1). Try enrolling another angle or adjusting lighting.")
                            .arg(QString::fromStdString(res)),
@@ -1573,12 +1595,14 @@ void MainWindow::showBanner(const QString& text, int type) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    // Keep C decimal formatting ('.') for config/face-store parsing regardless of desktop locale
+    std::setlocale(LC_NUMERIC, "C");
 
     KLocalizedString::setApplicationDomain("irhello");
     KAboutData about(
         QStringLiteral("irhello-ui"),
         QStringLiteral("IR Hello"),
-        QStringLiteral("1.4.0"),
+        QStringLiteral("1.4.1"),
         QStringLiteral("Native KDE IR Face Authentication for Linux"),
         KAboutLicense::MIT);
     KAboutData::setApplicationData(about);

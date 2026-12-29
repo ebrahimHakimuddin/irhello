@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include <syslog.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -138,10 +139,19 @@ std::string Config::apply_ini(std::istream& in, bool allow_path_overrides) {
 std::vector<uint8_t> parse_hex_bytes(const std::string& hex) {
     std::string clean;
     for (char c : hex) {
-        if (std::isxdigit(static_cast<unsigned char>(c))) clean.push_back(c);
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isxdigit(uc)) {
+            clean.push_back(c);
+        } else if (std::isspace(uc) || c == ':' || c == '-') {
+            continue;
+        } else {
+            return {};
+        }
     }
+    if (clean.empty() || (clean.size() % 2) != 0) return {};
     std::vector<uint8_t> out;
-    for (size_t i = 0; i + 1 < clean.size(); i += 2) {
+    out.reserve(clean.size() / 2);
+    for (size_t i = 0; i < clean.size(); i += 2) {
         uint8_t b = static_cast<uint8_t>(std::stoul(clean.substr(i, 2), nullptr, 16));
         out.push_back(b);
     }
@@ -181,7 +191,7 @@ Config Config::load(const std::string& explicit_path) {
         if (fs::exists(p)) {
             std::ifstream in(p);
             if (in.is_open()) {
-                cfg.apply_ini(in, geteuid() != 0);
+                cfg.load_warning = cfg.apply_ini(in, geteuid() != 0);
                 break;
             }
         }
@@ -200,7 +210,11 @@ bool Config::load_strict_pam(Config& out, std::string& err) {
         err = "Cannot open " + sys_cfg;
         return false;
     }
-    out.apply_ini(in, false);
+    out.load_warning = out.apply_ini(in, false);
+    if (!out.load_warning.empty()) {
+        audit_log(LOG_WARNING, "Ignored malformed value for key '" + out.load_warning +
+                                   "' in " + sys_cfg + "; using safe default");
+    }
 
     out.enforce_strict_bounds();
     out.models_dir = "/usr/share/irhello/models";

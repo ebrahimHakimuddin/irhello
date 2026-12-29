@@ -95,7 +95,7 @@ static void test_config() {
     check(!strict("device_path = /dev/v4l/by-path/x\n", c), "refuses missing USB pins");
     check(strict(kPins + "min_temporal_mad = 9\nskip_ssh = true\n", c) && c.min_raw_temporal_mad == 1.0,
           "keys retired in 1.4 are ignored");
-    // L6: strict parsing rejects trailing garbage, negative unsigned, out-of-range uint8, unknown bool
+    // L6 + N3: strict parsing rejects trailing garbage, negative unsigned, out-of-range uint8, unknown bool, bad hex
     for (const auto& [bad_ini, bad_key] : std::vector<std::pair<std::string, std::string>>{
              {"width = -1\n", "width"},
              {"ir_xu_unit = 300\n", "ir_xu_unit"},
@@ -103,10 +103,16 @@ static void test_config() {
              {"require_ir_pulse = maybe\n", "require_ir_pulse"},
              {"timeout_ms = 2000ms\n", "timeout_ms"},
              {"ir_xu_control = zzzz\n", "ir_xu_control"},
+             {"ir_xu_control = 0x010302\n", "ir_xu_control"},
+             {"ir_xu_control = 01 03 zz\n", "ir_xu_control"},
+             {"ir_xu_control = 01030\n", "ir_xu_control"},
          }) {
         std::istringstream bad_in(bad_ini);
         check(Config{}.apply_ini(bad_in, false) == bad_key, "rejects malformed " + bad_key);
     }
+    check(parse_hex_bytes("01 03 02") == std::vector<uint8_t>({0x01, 0x03, 0x02}), "accepts spaced hex");
+    check(strict(kPins + "detect_threshold = nope\n", c) && c.load_warning == "detect_threshold",
+          "load_strict_pam records malformed key warning");
     Config custom;
     custom.lockout_seconds = 3600;
     custom.min_ir_pulse_delta = 42.5;
